@@ -446,8 +446,8 @@ export default function RummyApp() {
     const under51forCircle = allActivePlayers.filter(i=>scoreForCircle(i)<51);
     const over51all = allActivePlayers.filter(i=>i!==W&&ns[i]>=51&&ns[i]<151);
     if(under51forCircle.length>=2 && over51all.length>0){
-      // היעד = הגבוה מבין כל השחקנים הפעילים (לא המנצח)
-      const hi51 = Math.max(...allActivePlayers.filter(i=>i!==W).map(i=>ns[i]));
+      // היעד = הגבוה מבין מי שמתחת ל-51 (כולל המנצח לפי ניקודו לפני הסיבוב)
+      const hi51 = Math.max(...under51forCircle.map(i=>scoreForCircle(i)));
       over51all.forEach(i=>{
         ns[i] = hi51;
         newPot+=50;
