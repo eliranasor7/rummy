@@ -415,40 +415,19 @@ export default function RummyApp() {
     // 6. עיגולים
     const circleCount = Array(n).fill(0);
     const didCircle = Array(n).fill(false);
-
-    // פונקציה: מי פעיל (לא הוסר ולא המנצח)
     const active = () => Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]&&i!==W);
-
-    // 6a. עיגול רגיל: מי שעל 151+ עיגל לגבוה מבין הבטוחים
-    // בדוק קודם: אם כולם (לא המנצח) על 151+ → משחק נגמר
-    const allActiveNow = Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]);
-    const everyoneOver = allActiveNow.every(i=>i===W||ns[i]>=151);
-    if(everyoneOver && allActiveNow.length>1){
-      allActiveNow.forEach(i=>{ if(i!==W) ne[i]=true; });
-    } else {
-      for(let iter=0;iter<20;iter++){
-        const over151 = active().filter(i=>ns[i]>=151);
-        if(over151.length===0) break;
-        const under151 = active().filter(i=>ns[i]<151);
-        if(under151.length===0){ active().forEach(i=>{ if(i!==W) ne[i]=true; }); break; }
-        const player = over151[0];
-        const hi = Math.max(2, ...under151.map(j=>ns[j]));
-        console.log(`עיגול: ${pNames[player]}(${ns[player]}) → ${hi}. under151: ${under151.map(j=>pNames[j]+'='+ns[j]).join(',')}`);
-        ns[player]=hi; newPot+=50; circleCount[player]++; didCircle[player]=true;
-        np[player].circles-=50;
-        np[player].roundLog.push({round:roundNum,label:`עיגול ל-${hi} → קופה`,val:-50});
-      }
-    }
-
-    // 6b. עיגול חובה
     const allActivePlayers = Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]);
-    const scoreForCircle = (i) => i===W ? scoresBefore[W] : ns[i];
-    const under51forCircle = allActivePlayers.filter(i=>scoreForCircle(i)<51);
-    const over51all = allActivePlayers.filter(i=>i!==W&&ns[i]>=51&&ns[i]<151);
-    if(under51forCircle.length>=2 && over51all.length>0){
-      // היעד = הגבוה מבין מי שמתחת ל-51 (כולל המנצח לפי ניקודו לפני הסיבוב)
-      const hi51 = Math.max(...under51forCircle.map(i=>scoreForCircle(i)));
-      over51all.forEach(i=>{
+
+    // ── חוק 51 (קודם!) ──
+    // אם יש 2+ שחקנים שהיו מתחת ל-51 לפני הסיבוב → עיגול חובה
+    const under51before = allActivePlayers.filter(i=>scoresBefore[i]<51);
+    const has51Rule = under51before.length>=2;
+
+    if(has51Rule){
+      // עוגלים לגבוה מבין מי שהיה מתחת ל-51, לפי ניקודם אחרי הסיבוב
+      const hi51 = Math.max(...under51before.map(i=>ns[i]));
+      const over51 = allActivePlayers.filter(i=>i!==W&&ns[i]>=51);
+      over51.forEach(i=>{
         ns[i] = hi51;
         newPot+=50;
         circleCount[i]++;
@@ -456,6 +435,24 @@ export default function RummyApp() {
         np[i].circles-=50;
         np[i].roundLog.push({round:roundNum,label:`עיגול חובה ל-${hi51} → קופה`,val:-50});
       });
+    } else {
+      // ── חוק 151 (רק אם אין חוק 51) ──
+      const everyoneOver = allActivePlayers.every(i=>i===W||ns[i]>=151);
+      if(everyoneOver && allActivePlayers.length>1){
+        allActivePlayers.forEach(i=>{ if(i!==W) ne[i]=true; });
+      } else {
+        for(let iter=0;iter<20;iter++){
+          const over151 = active().filter(i=>ns[i]>=151);
+          if(over151.length===0) break;
+          const under151 = active().filter(i=>ns[i]<151);
+          if(under151.length===0){ active().forEach(i=>{ if(i!==W) ne[i]=true; }); break; }
+          const player = over151[0];
+          const hi = Math.max(2, ...under151.map(j=>ns[j]));
+          ns[player]=hi; newPot+=50; circleCount[player]++; didCircle[player]=true;
+          np[player].circles-=50;
+          np[player].roundLog.push({round:roundNum,label:`עיגול ל-${hi} → קופה`,val:-50});
+        }
+      }
     }
 
     // 7. Build round history row
