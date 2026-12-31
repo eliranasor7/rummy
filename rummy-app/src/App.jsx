@@ -1,9 +1,104 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { initializeApp } from "firebase/app";
-import { getDatabase, ref, set, get, onValue } from "firebase/database";
+import { getDatabase, ref, onValue, runTransaction, set } from "firebase/database";
 
-// ─── Firebase ────────────────────────────────────────────────────────────────
-const firebaseConfig = {
+// ═══ מנוע המשחק ═══
+// נשמרים רק הנתונים שהוזנו (שחקנים + סיבובים). ניקוד, כסף וקופה מחושבים מהם
+// מחדש בכל פעם, ולכן מחיקת סיבוב מוחקת גם את כל התוספות שלו.
+export const SUITS = ["♠", "♥", "♣", "♦"];
+export const VALUES = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
+const isRed = (s) => s === "♥" || s === "♦";
+const LOW = 51, HIGH = 151;
+export const PAY = { circle: 50, joker: 100, first: 50, bingo: 150, color: 100, other: 50, noDrop: 100 };
+
+// חוקי העיגול. s = הניקוד אחרי הסיבוב, כולל המנצח עם הניקוד המצטבר שלו.
+//  1. שניים ומעלה מתחת ל-51: כל מי שעל 51+ מעגל לגבוה שמתחת ל-51.
+//  2. אחרת: מי שעל 151+ מעגל לגבוה שמתחת ל-151.
+//  3. נשאר רק אחד מתחת ל-151: הוא ניצח במשחק.
+export function applyCircles(s) {
+  const idx = s.map((_, i) => i);
+  const low = idx.filter((i) => s[i] < LOW);
+  const limit = low.length >= 2 ? LOW : HIGH;
+  const safe = idx.filter((i) => s[i] < limit);
+  if (limit === HIGH && safe.length === 1) return { scores: [...s], circled: [], limit, target: null, over: safe[0] };
+  const target = Math.max(...safe.map((i) => s[i]));
+  const circled = idx.filter((i) => s[i] >= limit);
+  return { scores: s.map((v) => (v >= limit ? target : v)), circled, limit, target, over: null };
+}
+
+export const bingoKey = (i, j) => Math.min(i, j) + "-" + Math.max(i, j);
+export function cardAmount(game, recv, other, suit) {
+  const mine = game.players[recv].card;
+  if (!mine) return 0;
+  if (mine.suit === suit) return game.bingo?.[bingoKey(recv, other)] ?? PAY.bingo;
+  return isRed(mine.suit) === isRed(suit) ? PAY.color : PAY.other;
+}
+
+export function dealOrder(players) {
+  const v = (p) => (p.card ? VALUES.indexOf(p.card.val) : 99);
+  return players.map((_, i) => i).sort((a, b) => v(players[a]) - v(players[b]) || a - b);
+}
+
+const CATS = ["joker", "card", "streak", "first", "circles", "game"];
+export function replay(game) {
+  const n = game.players.length, all = game.players.map((_, i) => i);
+  const order = dealOrder(game.players);
+  let scores = Array(n).fill(0), pot = 0, dbl = false, streak = { w: -1, c: 0 }, won = false, over = null;
+  const money = all.map(() => Object.fromEntries(CATS.map((c) => [c, 0])));
+  const circles = Array(n).fill(0);
+  const log = [];
+  game.rounds.forEach((r, k) => {
+    const dealer = order[k % n], before = [...scores];
+    if (r.parish) { dbl = true; log.push({ no: k + 1, parish: true, dealer, before, after: before, items: [] }); return; }
+    const mult = dbl ? 2 : 1, W = r.winner, items = [];
+    dbl = false;
+    const add = (i, cat, val, label) => { money[i][cat] += val; items.push({ i, cat, val, label }); };
+    const collect = (to, cat, label, amount) => {
+      let sum = 0;
+      all.forEach((i) => { if (i === to) return; const a = amount(i); if (a) { add(i, cat, -a, label); sum += a; } });
+      if (sum) add(to, cat, sum, label);
+    };
+    const added = all.map((i) => (i === W ? 0 : (r.noDrop?.[i] ? PAY.noDrop : Number(r.pts?.[i]) || 0) * mult));
+    const raw = scores.map((s, i) => (i === W ? s : Math.max(2, s + added[i])));
+    if (!won) { won = true; collect(W, "first", "ניצחון ראשון", () => PAY.first); }
+    streak = streak.w === W ? { w: W, c: streak.c + 1 } : { w: W, c: 1 };
+    if (streak.c >= 3) collect(W, "streak", streak.c + " ניצחונות ברצף", () => (streak.c === 3 ? 50 : 100));
+    if (r.joker) collect(W, "joker", "ג׳וקר חופשי", () => PAY.joker);
+    if (r.fell && game.players[r.fell.to]?.card)
+      collect(r.fell.to, "card", "נפל קלף " + r.fell.suit, (i) => (game.players[i].card ? cardAmount(game, r.fell.to, i, r.fell.suit) : 0));
+    const c = applyCircles(raw);
+    c.circled.forEach((i) => { pot += PAY.circle; circles[i]++; add(i, "circles", -PAY.circle, "עיגול ל־" + c.target); });
+    scores = c.scores;
+    if (c.over !== null) over = c.over;
+    log.push({ no: k + 1, dealer, winner: W, mult, before, added, raw, after: scores, circled: c.circled, limit: c.limit, target: c.target, noDrop: r.noDrop || {}, items });
+  });
+  // סיום: המנצח לוקח קופה + עלויות, והעיגולים שלו מתבטלים (גם מהקופה)
+  if (game.finish && over !== null) {
+    let sum = 0;
+    all.forEach((i) => { if (i !== over) { const b = Number(game.finish.bets?.[i]) || 0; money[i].game -= b; sum += b; } });
+    money[over].game += sum + pot + money[over].circles;
+    money[over].circles = 0;
+  }
+  const totals = money.map((m) => CATS.reduce((s, c) => s + m[c], 0));
+  const limit = scores.filter((s) => s < LOW).length >= 2 ? LOW : HIGH;
+  return { scores, money, totals, circles, pot, dbl, over, log, order, dealer: order[game.rounds.length % n], no: game.rounds.length + 1, limit };
+}
+
+export function settle(totals) {
+  const owe = totals.map((v, i) => ({ i, v })).filter((x) => x.v < 0).map((x) => ({ i: x.i, v: -x.v })).sort((a, b) => b.v - a.v);
+  const get = totals.map((v, i) => ({ i, v })).filter((x) => x.v > 0).sort((a, b) => b.v - a.v);
+  const out = [];
+  while (owe.length && get.length) {
+    const a = Math.min(owe[0].v, get[0].v);
+    out.push({ from: owe[0].i, to: get[0].i, v: a });
+    if (!(owe[0].v -= a)) owe.shift();
+    if (!(get[0].v -= a)) get.shift();
+  }
+  return out;
+}
+
+// ═══ סנכרון ═══
+const firebaseApp = initializeApp({
   apiKey: "AIzaSyDUnkaYOCDZWICH2HYDqqfI3L7WcyQg-v8",
   authDomain: "rummy-2cc58.firebaseapp.com",
   databaseURL: "https://rummy-2cc58-default-rtdb.firebaseio.com",
@@ -11,1564 +106,602 @@ const firebaseConfig = {
   storageBucket: "rummy-2cc58.firebasestorage.app",
   messagingSenderId: "502623408622",
   appId: "1:502623408622:web:0d540c326188c0ec7cfeff",
-};
-const firebaseApp = initializeApp(firebaseConfig);
+});
 const db = getDatabase(firebaseApp);
+const LIVE = "v2/doc", TERMS = "v2/terms", HIST = "history"; // history = אותה היסטוריה של הגרסה הישנה
+const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const asList = (v) => (v ? Object.values(v).filter((g) => g && g.players) : []);
 
-// ─── Storage ────────────────────────────────────────────────────────────────
-const GAME_KEY = "game";
-const HIST_KEY = "history";
-const POLL_MS  = 2500;
+const histKey = (g) => String(g.gameId || g.dateTs || g.date + g.winner + g.rounds + JSON.stringify(g.players));
+const applyOp = (l, op) => { const k = op.add ? histKey(op.add) : op.del; const rest = l.filter((g) => histKey(g) !== k); return op.add ? [...rest, op.add] : rest; };
 
-function histLoad() {
-  try { const v=localStorage.getItem("rummy-hist"); return v?JSON.parse(v):[]; } catch { return []; }
+// סכומים בין שחקנים נשמרים לפי שמות, ולכן חוזרים לבד במשחק הבא ובכל המכשירים.
+// s = סכום המשחק, b = בינגו. base = הסכום הרגיל, pairs = זוגות שסיכמו אחרת.
+const NO_TERMS = { ts: 0, names: ["עומרי", "ליאל", "אלירן", "אביעד", "עידן"], base: { s: "", b: "" }, pairs: {} };
+const pairName = (a, b) => [a.trim(), b.trim()].sort().join("|");
+const num = (v) => (v === "" || v === undefined || v === null ? undefined : Number(v));
+const pairVal = (t, a, b, f) => num(t.pairs[pairName(a, b)]?.[f]) ?? num(t.base[f]);
+function resolveTerms(t, names) {
+  const stake = {}, bingo = {};
+  names.forEach((a, i) => names.slice(i + 1).forEach((b, k) => {
+    const key = bingoKey(i, i + 1 + k), s = pairVal(t, a, b, "s"), g = pairVal(t, a, b, "b");
+    if (s !== undefined) stake[key] = s;
+    if (g !== undefined) bingo[key] = g;
+  }));
+  return { stake, bingo };
 }
-function histSave(data) {
-  try { localStorage.setItem("rummy-hist", JSON.stringify(data)); } catch {}
-  set(ref(db, HIST_KEY), data).catch(()=>{});
+
+function useStore(say) {
+  // rev עולה בכל שינוי. שינוי שמבוסס על גרסה ישנה נדחה במקום לדרוס מכשיר אחר.
+  const [doc, setDocState] = useState(() => lsGet("rummy2", { rev: 0, game: null }));
+  const [history, setHistory] = useState(() => asList(lsGet("rummy-hist", [])));
+  const [terms, setTerms] = useState(() => lsGet("rummy2-terms", NO_TERMS));
+  const termsRef = useRef(terms);
+  const seen = useRef(null);
+  const [online, setOnline] = useState(false);
+  const [ready, setReady] = useState(false);
+  const cur = useRef(doc), dirty = useRef(lsGet("rummy2-dirty", null));
+  const put = useCallback((d) => { cur.current = d; lsSet("rummy2", d); setDocState(d); }, []);
+  const mark = (v) => { dirty.current = v; lsSet("rummy2-dirty", v); };
+
+  const flying = useRef(false);
+  const push = useCallback(async () => {
+    if (flying.current) return;
+    flying.current = true;
+    try {
+      while (dirty.current !== null) {
+        const base = dirty.current, mine = cur.current, json = JSON.stringify(mine.game);
+        const res = await runTransaction(ref(db, LIVE), (s) => {
+          if (s && s.rev > base) {
+            if (s.rev === mine.rev && s.json === json) return s; // כבר נשמר
+            if (base === 0 && s.json === "null") return { rev: Math.max(s.rev + 1, mine.rev), json }; // משחק שנפתח בלי חיבור
+            return undefined;
+          }
+          return { rev: mine.rev, json };
+        }, { applyLocally: false });
+        const s = res.snapshot.val();
+        if (!res.committed) {
+          mark(null);
+          if (s) put({ rev: s.rev, game: JSON.parse(s.json) });
+          say("המשחק עודכן ממכשיר אחר, אז השינוי שלך לא נשמר. בדוק והזן שוב.");
+        } else if (cur.current === mine) {
+          mark(null);
+          if (s.rev !== mine.rev) put({ ...mine, rev: s.rev });
+        } else {
+          mark(s.rev);
+          if (cur.current.rev <= s.rev) put({ ...cur.current, rev: s.rev + 1 });
+        }
+      }
+      // עדכון שהגיע ממכשיר אחר בדיוק בזמן השמירה
+      if (seen.current && seen.current.rev > cur.current.rev) put({ rev: seen.current.rev, game: JSON.parse(seen.current.json) });
+    } catch { say("השמירה לשרת נכשלה. הנתונים שמורים במכשיר וננסה שוב."); }
+    finally { flying.current = false; }
+  }, [put, say]);
+
+  // שינויים בהיסטוריה נשמרים בתור עד שהשרת מאשר, גם אם האתר נסגר באמצע
+  const queue = useRef(lsGet("rummy2-queue", []));
+  const server = useRef(history);
+  const showHist = useCallback(() => { const l = queue.current.reduce(applyOp, server.current); setHistory(l); lsSet("rummy-hist", l); }, []);
+  const flushing = useRef(false);
+  const flush = useCallback(async () => {
+    if (flushing.current) return;
+    flushing.current = true;
+    try {
+      while (queue.current.length) {
+        const op = queue.current[0];
+        const res = await runTransaction(ref(db, HIST), (v) => applyOp(asList(v), op));
+        server.current = asList(res.snapshot.val());
+        queue.current = queue.current.slice(1); lsSet("rummy2-queue", queue.current); showHist();
+      }
+    } catch { say("עדכון ההיסטוריה ממתין לשרת וננסה שוב."); }
+    finally { flushing.current = false; }
+  }, [say, showHist]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setReady(true), 2500);
+    const offs = [
+      onValue(ref(db, LIVE), (snap) => {
+        setReady(true);
+        const s = snap.val();
+        seen.current = s;
+        if (dirty.current !== null) return;
+        if (s) put({ rev: s.rev, game: JSON.parse(s.json) });
+      }),
+      onValue(ref(db, HIST), (snap) => { server.current = asList(snap.val()); showHist(); }),
+      onValue(ref(db, TERMS), (snap) => {
+        const v = snap.val() ? JSON.parse(snap.val()) : null, mine = termsRef.current;
+        if (v && v.ts >= mine.ts) { termsRef.current = v; lsSet("rummy2-terms", v); setTerms(v); }
+        else if (mine.ts) set(ref(db, TERMS), JSON.stringify(mine)).catch(() => {});
+      }),
+      onValue(ref(db, ".info/connected"), (snap) => { const on = !!snap.val(); setOnline(on); if (on) { push(); flush(); } }),
+    ];
+    return () => { clearTimeout(t); offs.forEach((f) => f()); };
+  }, [push, flush, put, showHist]);
+
+  const save = (game) => {
+    if (dirty.current === null) mark(cur.current.rev);
+    put({ rev: cur.current.rev + 1, game });
+    push();
+  };
+  const editHistory = (op) => { queue.current = [...queue.current, op]; lsSet("rummy2-queue", queue.current); showHist(); flush(); };
+  const saveTerms = (t) => {
+    const v = { ...t, ts: Date.now() };
+    termsRef.current = v; lsSet("rummy2-terms", v); setTerms(v);
+    set(ref(db, TERMS), JSON.stringify(v)).catch(() => {});
+  };
+  return { terms, saveTerms, game: doc.game, history, online, ready, save, editHistory };
 }
 
-async function sharedGet(key) {
-  try {
-    const snap = await get(ref(db, key));
-    return snap.exists() ? snap.val() : null;
-  } catch { return null; }
-}
-async function sharedSet(key, val) {
-  try { await set(ref(db, key), val); } catch {}
-}
-
-// ─── Constants ────────────────────────────────────────────────────────────────
-const DEFAULT_NAMES = ["עומרי","ליאל","אלירן","אביעד","עידן"];
-const SUITS = ["♠","♣","♦","♥"];
-const SUIT_COLORS = {"♠":"#cbd5e1","♣":"#cbd5e1","♦":"#f87171","♥":"#f87171"};
-const SUIT_NAMES = {"♠":"ספייד","♣":"תלתן","♦":"יהלום","♥":"לב"};
-const SUIT_MULT = {"♠":1,"♣":1,"♦":2,"♥":3}; // relative to base: same suit=3x, diamond=2x, other=1x
-const VALUES = ["A","2","3","4","5","6","7","8","9","10","J","Q","K"];
-const VALUE_SCORES = {A:1,2:2,3:3,4:4,5:5,6:6,7:7,8:8,9:9,10:10,J:11,Q:12,K:13};
-
-const C = {
-  bg:"#060e1a", surface:"#0c1829", card:"#101f35", border:"#1a3050",
-  borderLight:"#243d5a", text:"#e2e8f0", muted:"#4a6080",
-  green:"#22c55e", red:"#ef4444", amber:"#f59e0b", accent:"#0ea5e9",
+// ═══ רכיבים קטנים ═══
+const Money = ({ v, big }) => <span dir="ltr" className={"money " + (v > 0 ? "up" : v < 0 ? "down" : "zero") + (big ? " big" : "")}>{v > 0 ? "+" : v < 0 ? "−" : ""}{Math.abs(v)}₪</span>;
+const Card = ({ c }) => <span dir="ltr" className={"pc" + (c && isRed(c.suit) ? " red" : "")}>{c ? c.val + c.suit : "–"}</span>;
+const Icon = ({ d }) => <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>;
+const I = {
+  back: "M9 5l7 7-7 7", close: "M6 6l12 12M18 6L6 18", stats: "M5 20v-7M12 20V5M19 20v-10", undo: "M9 14l-5-5 5-5M4 9h10a6 6 0 010 12h-3",
+  share: "M12 15V4M8 8l4-4 4 4M5 13v6h14v-6", more: "M12 5v.01M12 12v.01M12 19v.01", coins: "M12 3v18M16 7H10a2.5 2.5 0 000 5h4a2.5 2.5 0 010 5H7", plus: "M12 5v14M5 12h14", trash: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
 };
+const IconBtn = ({ d, label, ...p }) => <button className="icon" aria-label={label} title={label} {...p}><Icon d={d} /></button>;
 
-// ─── Phone Numpad (1,2,3 top row) ────────────────────────────────────────────
-function Numpad({ value, onChange, onConfirm, label }) {
-  // Phone layout: 1 2 3 / 4 5 6 / 7 8 9 / ⌫ 0 ✓
-  const rows = [["1","2","3"],["4","5","6"],["7","8","9"],["⌫","0","✓"]];
-  const press = (k) => {
-    if (k==="⌫") { onChange(value.slice(0,-1)); return; }
-    if (k==="✓") { onConfirm(); return; }
-    if (value.length>=3) return;
-    onChange(value===""||value==="0" ? k : value+k);
+function Sheet({ title, onClose, children }) {
+  useEffect(() => {
+    const k = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onClose]);
+  return (
+    <div className="veil" onClick={onClose}>
+      <section className="sheet" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <header><h2>{title}</h2><IconBtn d={I.close} label="סגירה" onClick={onClose} /></header>
+        {children}
+      </section>
+    </div>
+  );
+}
+function Confirm({ title, text, yes, onYes, onClose }) {
+  return <Sheet title={title} onClose={onClose}><p className="note">{text}</p>
+    <div className="row2"><button className="btn ghost" onClick={onClose}>ביטול</button><button className="btn danger" onClick={onYes}>{yes}</button></div></Sheet>;
+}
+function Pad({ value, onChange, onNext, extra, next = "הבא" }) {
+  const key = (k) => onChange(k === "del" ? value.slice(0, -1) : (value + k).replace(/^0+(?=\d)/, "").slice(0, 4));
+  return (
+    <div className="pad" dir="ltr">
+      {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((k) => <button key={k} onClick={() => key(k)}>{k}</button>)}
+      <button onClick={() => key("del")} aria-label="מחיקת ספרה">⌫</button><button onClick={() => key("0")}>0</button>
+      <button className="go" onClick={onNext}>{next}</button>
+      {extra}
+    </div>
+  );
+}
+
+// ═══ סכומים ═══
+const AmountInput = ({ value, onChange, placeholder, label }) => <input inputMode="numeric" aria-label={label} placeholder={placeholder} value={value ?? ""} onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 5))} />;
+function TermsEditor({ terms, names, onChange }) {
+  const [who, setWho] = useState(0);
+  const me = names[who] === undefined ? 0 : who;
+  const setPair = (a, b, f, v) => { const k = pairName(a, b), n = { ...terms.pairs[k], [f]: v }; const pairs = { ...terms.pairs, [k]: n }; if (!n.s && !n.b) delete pairs[k]; onChange({ ...terms, pairs }); };
+  const special = (i) => names.some((b, j) => j !== i && terms.pairs[pairName(names[i], b)]);
+  return (
+    <div className="terms">
+      <div className="trow head"><span /><span>משחק</span><span>בינגו</span></div>
+      <div className="trow"><b>הסכום הרגיל</b>
+        <AmountInput label="סכום משחק רגיל" placeholder="–" value={terms.base.s} onChange={(v) => onChange({ ...terms, base: { ...terms.base, s: v } })} />
+        <AmountInput label="סכום בינגו רגיל" placeholder={String(PAY.bingo)} value={terms.base.b} onChange={(v) => onChange({ ...terms, base: { ...terms.base, b: v } })} /></div>
+      <p className="lbl">מי משחק על סכום אחר?</p>
+      <div className="chips">{names.map((n, i) => <button type="button" key={i} className="chip" aria-pressed={me === i} onClick={() => setWho(i)}>{n}{special(i) && <i className="dot" title="יש סכום מיוחד" />}</button>)}</div>
+      {names.map((n, j) => j !== me && <div className="trow" key={j}><span>{names[me]} מול <b>{n}</b></span>
+        {["s", "b"].map((f) => <AmountInput key={f} label={(f === "s" ? "סכום משחק " : "סכום בינגו ") + names[me] + " מול " + n} placeholder={String(num(terms.base[f]) ?? (f === "b" ? PAY.bingo : "–"))} value={terms.pairs[pairName(names[me], n)]?.[f]} onChange={(v) => setPair(names[me], n, f, v)} />)}</div>)}
+      <p className="note">סכום המשחק הוא מה שהמפסיד משלם למנצח המשחק. שדה ריק = הסכום הרגיל. מה שקובעים לשחקן אחד מתעדכן גם אצל השני.</p>
+    </div>
+  );
+}
+
+// ═══ פתיחת משחק ═══
+function Setup({ history, terms: saved, online, onStart, onHistory }) {
+  const from = (t) => t.names.map((name) => ({ name, card: null }));
+  const [players, setPlayers] = useState(() => from(saved));
+  const [terms, setTermsLocal] = useState(saved);
+  const touched = useRef(false);
+  const [pick, setPick] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => { if (!touched.current) { setPlayers(from(saved)); setTermsLocal(saved); } }, [saved]);
+  const edit = (f) => { touched.current = true; setErr(""); setPlayers(f); };
+  const change = (i, p) => edit((a) => a.map((x, j) => (j === i ? { ...x, ...p } : x)));
+  const used = players.map((p) => p.name.trim());
+  const valid = used.every(Boolean) && new Set(used).size === used.length;
+  const known = [...new Set(history.slice().reverse().flatMap((g) => g.players.map((p) => p.name)))].filter((x) => x && !used.includes(x)).slice(0, 10);
+  const start = () => {
+    if (used.some((x) => !x)) return setErr("חסר שם של שחקן.");
+    if (!valid) return setErr("יש שני שחקנים עם אותו שם.");
+    onStart({ id: Date.now(), players: players.map((p) => ({ name: p.name.trim(), card: p.card })), ...resolveTerms(terms, used), rounds: [], finish: null }, { ...terms, names: used });
   };
   return (
-    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:10}}>
-      {label&&<div style={{color:C.muted,fontSize:13,textAlign:"center"}}>{label}</div>}
-      <div style={{
-        background:C.bg,border:`2px solid ${C.accent}`,borderRadius:14,
-        padding:"10px 40px",fontSize:46,fontWeight:900,color:C.text,
-        minWidth:170,textAlign:"center",letterSpacing:4,fontVariantNumeric:"tabular-nums",
-      }}>{value===""?"0":value}</div>
-      <div style={{display:"flex",flexDirection:"column",gap:8,width:234,direction:"ltr"}}>
-        {rows.map((row,ri)=>(
-          <div key={ri} style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8}}>
-            {row.map(k=>(
-              <button key={k} onClick={()=>press(k)} style={{
-                background:k==="✓"?C.green:k==="⌫"?"#1a2a3a":C.card,
-                border:`1px solid ${k==="✓"?C.green:C.border}`,
-                borderRadius:14,padding:"16px 0",
-                color:k==="✓"?"#fff":k==="⌫"?C.muted:C.text,
-                fontSize:k==="✓"||k==="⌫"?20:24,fontWeight:700,cursor:"pointer",
-              }}
-              onPointerDown={e=>e.currentTarget.style.transform="scale(0.92)"}
-              onPointerUp={e=>e.currentTarget.style.transform="scale(1)"}
-              >{k}</button>
-            ))}
+    <main className="page">
+      <header className="top"><h1>רמי</h1><button className="btn small felt" onClick={onHistory}>היסטוריה</button></header>
+      <section className="panel">
+        {!online && <p className="err">אין חיבור. ייתכן שכבר יש משחק פעיל במכשיר אחר.</p>}
+        <h2>מי משחק הערב?</h2>
+        <p className="note">בחר לכל שחקן את הקלף שהרים. הנמוך מחלק ראשון, ואס הוא הנמוך ביותר.</p>
+        {players.map((p, i) => (
+          <div className="pl" key={i}>
+            <input value={p.name} aria-label={"שם שחקן " + (i + 1)} placeholder={"שחקן " + (i + 1)} maxLength={14} onChange={(e) => change(i, { name: e.target.value })} />
+            <button className={"cardbtn" + (p.card ? " has" : "")} onClick={() => setPick(i)} aria-label={"קלף של " + (p.name || "שחקן " + (i + 1))}>{p.card ? <Card c={p.card} /> : "קלף"}</button>
+            {players.length > 3 && <IconBtn d={I.close} label={"הסרת " + (p.name || "שחקן")} onClick={() => edit((a) => a.filter((_, j) => j !== i))} />}
           </div>
         ))}
-      </div>
-    </div>
+        {players.length < 6 && <div className="chips">
+          <button className="chip" onClick={() => edit((a) => [...a, { name: "", card: null }])}>+ שחקן</button>
+          {known.map((k) => <button key={k} className="chip" onClick={() => edit((a) => { const e = a.findIndex((x) => !x.name.trim()); return e >= 0 ? a.map((x, j) => (j === e ? { ...x, name: k } : x)) : [...a, { name: k, card: null }]; })}>{k}</button>)}
+        </div>}
+      </section>
+      <section className="panel">
+        <h2>על כמה משחקים?</h2>
+        {saved.ts > 0 && <p className="note">הסכומים מהמשחק הקודם כבר כאן. אם לא השתנה כלום, פשוט מתחילים.</p>}
+        {valid ? <TermsEditor terms={terms} names={used} onChange={(t) => { touched.current = true; setTermsLocal(t); }} /> : <p className="note">קודם מלא שם שונה לכל שחקן.</p>}
+        {err && <p className="err" role="alert">{err}</p>}
+      </section>
+      <div className="dock"><button className="btn gold wide" onClick={start}>התחל משחק</button></div>
+      {pick !== null && <CardPick p={players[pick]} taken={players.filter((x, j) => j !== pick && x.card).map((x) => x.card.val)} onClose={() => setPick(null)} onPick={(card) => { change(pick, { card }); setPick(null); }} />}
+    </main>
   );
 }
-
-// ─── CardPicker (value + suit, value blocks taken) ────────────────────────────
-function CardPicker({ value, onChange, takenValues=[], playerName }) {
-  const [selVal, setSelVal] = useState(value?.val||null);
+function TermsSheet({ game, terms, onSave, onClose }) {
+  const [t, setT] = useState(terms);
+  return <Sheet title="סכומים בין השחקנים" onClose={onClose}><TermsEditor terms={t} names={game.players.map((p) => p.name)} onChange={setT} />
+    <p className="note">שינוי בינגו מחשב מחדש גם בינגו שכבר נפל במשחק הזה.</p><button className="btn wide" onClick={() => onSave(t)}>שמור סכומים</button></Sheet>;
+}
+function CardPick({ p, taken, onPick, onClose }) {
+  const [val, setVal] = useState(p.card?.val || null);
   return (
-    <div style={{direction:"rtl"}}>
-      <div style={{color:C.muted,fontSize:12,marginBottom:10}}>קלף של {playerName}</div>
-      <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:14}}>
-        {VALUES.map(v=>{
-          const blocked=takenValues.includes(v);
-          return (
-            <button key={v} onClick={()=>!blocked&&setSelVal(v===selVal?null:v)} style={{
-              background:selVal===v?C.accent:C.card,
-              border:`1px solid ${selVal===v?C.accent:C.border}`,
-              borderRadius:10,padding:"9px 12px",
-              color:blocked?C.muted:C.text,
-              fontSize:15,fontWeight:700,cursor:blocked?"not-allowed":"pointer",
-              opacity:blocked?0.3:1,minWidth:42,
-            }}>{v}</button>
-          );
-        })}
-      </div>
-      {selVal&&(
-        <>
-          <div style={{color:C.muted,fontSize:12,marginBottom:8}}>בחר סוויט</div>
-          <div style={{display:"flex",gap:10,justifyContent:"center"}}>
-            {SUITS.map(s=>{
-              const sel=value?.val===selVal&&value?.suit===s;
-              return (
-                <button key={s} onClick={()=>onChange({val:selVal,suit:s})} style={{
-                  background:sel?C.accent:C.card,border:`2px solid ${sel?C.accent:C.border}`,
-                  borderRadius:12,padding:"11px 16px",color:SUIT_COLORS[s],
-                  fontSize:24,cursor:"pointer",fontWeight:700,textAlign:"center",
-                }}>{s}<div style={{fontSize:10,color:sel?"#fff":C.muted,marginTop:2}}>{SUIT_NAMES[s]}</div></button>
-              );
-            })}
-          </div>
-        </>
-      )}
-      {value&&<div style={{textAlign:"center",marginTop:10,color:C.accent,fontWeight:700,fontSize:15}}>✓ {value.val}{value.suit}</div>}
-    </div>
+    <Sheet title={"הקלף של " + (p.name || "השחקן")} onClose={onClose}>
+      <div className="vals" dir="ltr">{VALUES.map((v) => <button key={v} disabled={taken.includes(v)} aria-pressed={val === v} onClick={() => setVal(v)}>{v}</button>)}</div>
+      <p className="note">{val ? "עכשיו בחר צורה" : "בחר מספר"}</p>
+      <div className="suits">{SUITS.map((s) => <button key={s} disabled={!val} className={isRed(s) ? "red" : ""} onClick={() => onPick({ val, suit: s })}>{s}</button>)}</div>
+      {p.card && <button className="link" onClick={() => onPick(null)}>הסרת הקלף</button>}
+    </Sheet>
   );
 }
 
-// ─── Money badge ──────────────────────────────────────────────────────────────
-function Money({v,size=14}) {
-  if(v===0) return <span style={{color:C.muted,fontSize:size}}>0₪</span>;
-  return <span style={{color:v>0?C.green:C.red,fontWeight:700,fontSize:size}}>{v>0?"+":""}{v}₪</span>;
+// ═══ לוח המשחק ═══
+const why = (names, l) => l.circled?.length
+  ? names(l.circled) + (l.circled.length > 1 ? " עיגלו ל־" : " עיגל ל־") + l.target + ", הניקוד הגבוה מתחת ל־" + l.limit
+  : "";
+function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistory, onPlayer }) {
+  const nm = (i) => game.players[i].name;
+  const names = (a) => a.map(nm).join(", ");
+  const last = st.log[st.log.length - 1];
+  return (
+    <main className="page">
+      <header className="top">
+        <div><h1>סיבוב {st.no}</h1><p className="sync"><i className={online ? "on" : ""} />{online ? (readOnly ? "צפייה חיה" : "מסונכרן") : "אין חיבור, נשמר במכשיר"}</p></div>
+        <div className="acts"><IconBtn d={I.stats} label="היסטוריה" onClick={onHistory} />{!readOnly && <IconBtn d={I.more} label="אפשרויות" onClick={onMenu} />}</div>
+      </header>
+      <div className="facts">
+        <div><small>מחלק</small><b>{nm(st.dealer)}</b></div>
+        <div><small>קופה</small><b dir="ltr">{st.pot}₪</b></div>
+        <div><small>עיגול מ־</small><b>{st.limit}</b></div>
+      </div>
+      {st.dbl && <p className="dbl">אחרי פריש: הנקודות בסיבוב הזה כפולות</p>}
+      <section className="board">
+        {st.order.map((i) => { const s = st.scores[i], left = st.limit - s; return (
+          <button className="pr" key={i} onClick={() => onPlayer(i)}>
+            <span className="who"><b>{nm(i)}</b>{game.players[i].card && <Card c={game.players[i].card} />}{st.dealer === i && <em>מחלק</em>}</span>
+            <span className="sc">{s}</span>
+            <span className="track"><i className={s >= LOW ? "hot" : ""} style={{ width: Math.min(100, (s / HIGH) * 100) + "%" }} /></span>
+            <span className="sub">{left > 0 ? "נשארו " + left : ""}{st.circles[i] > 0 && <u>{st.circles[i] === 1 ? "עיגול אחד" : st.circles[i] + " עיגולים"}</u>}</span>
+            <Money v={st.totals[i]} />
+          </button>); })}
+      </section>
+      {last?.circled?.length > 0 && <p className="why">{why(names, last)}</p>}
+      {st.log.length > 0 && <Rounds game={game} st={st} />}
+      {!readOnly && <div className="dock"><button className="btn felt" onClick={onParish}>פריש</button><button className="btn gold wide" onClick={onRound}>הזן סיבוב</button></div>}
+    </main>
+  );
+}
+function Rounds({ game, st }) {
+  const [open, setOpen] = useState(null);
+  const names = (a) => a.map((i) => game.players[i].name).join(", ");
+  return (
+    <section className="panel">
+      <h2>הסיבובים</h2>
+      <div className="scroll"><table className="rounds">
+        <thead><tr><th>#</th>{st.order.map((i) => <th key={i}>{game.players[i].name}</th>)}</tr></thead>
+        <tbody>{st.log.slice().reverse().map((l) => [
+          <tr key={l.no} onClick={() => setOpen(open === l.no ? null : l.no)}>
+            <th scope="row"><button aria-expanded={open === l.no} aria-label={"פירוט סיבוב " + l.no}>{l.no}</button></th>
+            {l.parish ? <td colSpan={st.order.length} className="par">פריש</td> : st.order.map((i) => <td key={i} className={i === l.winner ? "win" : ""}>
+              <small dir="ltr">{i === l.winner ? "ניצח" : "+" + l.added[i]}</small><b className={l.circled.includes(i) ? "circ" : ""}>{l.after[i]}</b></td>)}
+          </tr>,
+          open === l.no && !l.parish && <tr key={l.no + "d"} className="det"><td colSpan={st.order.length + 1}>
+            {l.mult === 2 && <p>סיבוב כפול אחרי פריש.</p>}
+            {Object.keys(l.noDrop).some((i) => l.noDrop[i]) && <p>לא הורידו: {names(Object.keys(l.noDrop).filter((i) => l.noDrop[i]))}.</p>}
+            {l.circled.length > 0 ? <p>{why(names, l)}.</p> : <p>לא היה עיגול בסיבוב הזה.</p>}
+            {l.items.filter((x) => x.cat !== "circles" && x.val > 0).map((x, k) => <p key={k}>{x.label}: {game.players[x.i].name} <Money v={x.val} /></p>)}
+          </td></tr>])}</tbody>
+      </table></div>
+      <p className="note">מספר בתוך עיגול אדום: השחקן עיגל לניקוד הזה. לחיצה על שורה פותחת פירוט.</p>
+    </section>
+  );
+}
+const CAT_LABEL = { joker: "ג׳וקר", card: "קלף", streak: "רצף ניצחונות", first: "ניצחון ראשון", circles: "עיגולים", game: "עלות / קופה" };
+function PlayerSheet({ game, st, i, onClose }) {
+  return (
+    <Sheet title={game.players[i].name} onClose={onClose}>
+      <dl className="cats">{Object.keys(CAT_LABEL).map((c) => <div key={c}><dt>{CAT_LABEL[c]}</dt><dd><Money v={st.money[i][c]} /></dd></div>)}
+        <div className="sum"><dt>סה״כ</dt><dd><Money v={st.totals[i]} big /></dd></div></dl>
+      {st.log.filter((l) => l.items.some((x) => x.i === i)).map((l) => <div className="lg" key={l.no}><h3>סיבוב {l.no}</h3>
+        {l.items.filter((x) => x.i === i).map((x, k) => <p key={k}><span>{x.label}</span><Money v={x.val} /></p>)}</div>)}
+      {game.finish && st.over === i && st.circles[i] > 0 && <p className="note">העיגולים של מנצח המשחק מתבטלים, ולכן הם לא נכללים בסה״כ.</p>}
+    </Sheet>
+  );
 }
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-const blankPersonal = () => ({
-  joker:0, card:0, consec:0, firstWin:0, gameBet:0, circles:0,
-  roundLog:[],
-});
-const personalTotal = p => p.joker+p.card+p.consec+p.firstWin+p.gameBet+p.circles;
+// ═══ הזנת סיבוב ═══
+function RoundEntry({ game, st, onClose, onSave }) {
+  const [step, setStep] = useState(0);
+  const [W, setW] = useState(null);
+  const [pts, setPts] = useState({});
+  const [noDrop, setNoDrop] = useState({});
+  const [joker, setJoker] = useState(false);
+  const [fell, setFell] = useState(null);
+  const [act, setAct] = useState(null);
+  const nm = (i) => game.players[i].name;
+  const losers = st.order.filter((i) => i !== W);
+  const filled = (i, p = pts, d = noDrop) => d[i] || (p[i] !== undefined && p[i] !== "");
+  const advance = (p, d) => { const nx = [...losers.slice(losers.indexOf(act) + 1), ...losers].find((i) => !filled(i, p, d)); if (nx === undefined) setStep(2); else setAct(nx); };
+  const round = { winner: W, pts: Object.fromEntries(losers.map((i) => [i, Number(pts[i]) || 0])), noDrop: Object.fromEntries(losers.filter((i) => noDrop[i]).map((i) => [i, true])), joker, fell: fell?.suit ? fell : null };
+  const withCard = st.order.filter((i) => game.players[i].card);
+  const pre = step === 2 ? replay({ ...game, rounds: [...game.rounds, round] }) : null;
+  const pl = pre && pre.log[pre.log.length - 1];
+  return (
+    <main className="page entry">
+      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={() => (step ? setStep(step - 1) : onClose())} /><h1>סיבוב {st.no}</h1><IconBtn d={I.close} label="ביטול הסיבוב" onClick={onClose} /></header>
+      {st.dbl && <p className="dbl">הקלד נקודות רגילות. ההכפלה אוטומטית.</p>}
+      {step === 0 && <section className="panel"><h2>מי ניצח בסיבוב?</h2>
+        <div className="winners">{st.order.map((i) => <button key={i} aria-pressed={W === i} onClick={() => { if (W !== i) { setPts({}); setNoDrop({}); } setW(i); setAct(st.order.find((x) => x !== i)); setStep(1); }}>{nm(i)}<small>{st.scores[i]}</small></button>)}</div></section>}
+      {step === 1 && <section className="panel"><h2>כמה נקודות נשארו ביד?</h2>
+        <div className="pts">{losers.map((i) => <button key={i} aria-pressed={act === i} onClick={() => setAct(i)}><span>{nm(i)}</span><b className={filled(i) ? "" : "empty"}>{noDrop[i] ? "לא הוריד · 100" : pts[i] || "0"}</b></button>)}</div>
+        <Pad value={noDrop[act] ? "" : pts[act] || ""} onChange={(v) => { setNoDrop({ ...noDrop, [act]: false }); setPts({ ...pts, [act]: v }); }}
+          onNext={() => filled(act) && advance(pts, noDrop)}
+          extra={<button className="nd" dir="rtl" onClick={() => { const d = { ...noDrop, [act]: true }, p = { ...pts, [act]: "" }; setNoDrop(d); setPts(p); advance(p, d); }}>לא הוריד יד (100)</button>} />
+      </section>}
+      {step === 2 && <>
+        <section className="panel"><h2>תוספות</h2>
+          <button className="tog" role="switch" aria-checked={joker} onClick={() => setJoker(!joker)}><span><b>ג׳וקר חופשי</b><small>100₪ מכל שחקן אל {nm(W)}</small></span><i /></button>
+          {withCard.length > 1 ? <button className="tog" role="switch" aria-checked={!!fell} onClick={() => setFell(fell ? null : { to: null, suit: null })}><span><b>נפל קלף</b><small>בינגו לפי הסכום שנקבע, אותו צבע 100₪, צבע שני 50₪</small></span><i /></button>
+            : <p className="note">אפשר לסמן ״נפל קלף״ רק כשהוגדרו קלפים בתחילת המשחק.</p>}
+          {fell && <><p className="lbl">של מי הקלף?</p><div className="chips">{withCard.map((i) => <button key={i} className="chip" aria-pressed={fell.to === i} onClick={() => setFell({ to: i, suit: null })}>{nm(i)} <Card c={game.players[i].card} /></button>)}</div>
+            {fell.to !== null && <><p className="lbl">איזו צורה נפלה?</p><div className="suits">{SUITS.map((s) => { const mine = game.players[fell.to].card.suit; return <button key={s} aria-pressed={fell.suit === s} className={isRed(s) ? "red" : ""} onClick={() => setFell({ ...fell, suit: s })}>{s}<small>{mine === s ? "בינגו" : isRed(mine) === isRed(s) ? "100₪" : "50₪"}</small></button>; })}</div></>}</>}
+        </section>
+        <section className="panel"><h2>ככה זה ייצא</h2>
+          <table className="pre"><tbody>{st.order.map((i) => { const d = pre.totals[i] - st.totals[i]; return <tr key={i}><th scope="row">{nm(i)}</th><td dir="ltr" className="eq">{i === W ? "ניצח" : pl.before[i] + " + " + pl.added[i]}</td>
+            <td dir="ltr" className="res">{pl.raw[i] !== pl.after[i] && <s>{pl.raw[i]}</s>} <b className={pl.circled.includes(i) ? "circ" : ""}>{pl.after[i]}</b></td><td><Money v={d} /></td></tr>; })}</tbody></table>
+          <p className="why in">{pre.over !== null ? nm(pre.over) + " נשאר לבד מתחת ל־151 ומנצח במשחק." : pl.circled.length ? why((a) => a.map(nm).join(", "), pl) + "." : "אין עיגול בסיבוב הזה."}</p>
+        </section>
+        <div className="dock"><button className="btn gold wide" disabled={!!fell && !fell.suit} onClick={() => onSave(round)}>{fell && !fell.suit ? "השלם את פרטי הקלף" : "שמור סיבוב"}</button></div>
+      </>}
+    </main>
+  );
+}
 
-// ══════════════════════════════════════════════════════════════════════════════
-export default function RummyApp() {
-  // ── Setup state ──
-  const [phase, setPhase]     = useState("setup");
-  const [playerCount, setPlayerCount] = useState(5);
-  const [names, setNames]     = useState([...DEFAULT_NAMES]);
-  const [cards, setCards]     = useState([null,null,null,null,null]);
-  const [editingCard, setEditingCard] = useState(null);
-  // circleBets[i][j] and cardBets[i][j] — both symmetric, default 50
-  const [circleBets, setCircleBets] = useState(()=>Array(5).fill(null).map(()=>Array(5).fill(50)));
-  const [cardBets,   setCardBets]   = useState(()=>Array(5).fill(null).map(()=>Array(5).fill(150)));
-  // Setup UI: which player is expanded, which rivals selected, which field editing
-  const [expandedPlayer, setExpandedPlayer] = useState(null);
-  const [selectedRivals, setSelectedRivals] = useState([]);
-  const [betEditField, setBetEditField] = useState(null); // "circle"|"card"
-  const [betInput, setBetInput] = useState("");
+// ═══ סיום ═══
+function Finish({ game, st, readOnly, onDone, onUndo }) {
+  const losers = st.order.filter((i) => i !== st.over);
+  const [bets, setBets] = useState(() => Object.fromEntries(losers.map((i) => [i, game.stake?.[bingoKey(i, st.over)]]).filter((x) => x[1] !== undefined).map(([i, v]) => [i, String(v)])));
+  const [act, setAct] = useState(losers.find((i) => !bets[i]) ?? losers[0]);
+  const all = losers.every((i) => bets[i]);
+  const preset = losers.every((i) => game.stake?.[bingoKey(i, st.over)] !== undefined);
+  const sum = losers.reduce((s, i) => s + (Number(bets[i]) || 0), 0);
+  const nm = (i) => game.players[i].name;
+  const go = () => { const nx = losers.find((i) => i !== act && !bets[i]); if (bets[act] && nx !== undefined) setAct(nx); };
+  return (
+    <main className="page">
+      <div className="champ"><p>ניצח במשחק</p><h1>{nm(st.over)}</h1></div>
+      {readOnly ? <p className="why">ממתינים להזנת עלויות המשחק.</p> : <>
+        <section className="panel"><h2>כמה כל אחד משלם על המשחק?</h2>
+          {preset && <p className="note">הסכומים מולאו לפי מה שנקבע בתחילת המשחק. אפשר לתקן.</p>}
+          <div className="pts">{losers.map((i) => <button key={i} aria-pressed={act === i} onClick={() => setAct(i)}><span>{nm(i)}</span><b dir="ltr" className={bets[i] ? "" : "empty"}>{bets[i] || 0}₪</b></button>)}</div>
+          <Pad value={bets[act] || ""} onChange={(v) => setBets({ ...bets, [act]: v })} onNext={go} extra={<button className="nd" dir="rtl" disabled={!bets[act]} onClick={() => setBets(Object.fromEntries(losers.map((i) => [i, bets[act]])))}>אותו סכום לכולם</button>} />
+          <p className="why in">{nm(st.over)} מקבל {sum + st.pot - st.circles[st.over] * 50}₪: עלויות {sum}₪ וקופה {st.pot - st.circles[st.over] * 50}₪{st.circles[st.over] > 0 ? " (העיגולים שלו מתבטלים)" : ""}.</p>
+          <button className="link" onClick={onUndo}>טעות בסיבוב האחרון? מחק והזן שוב</button></section>
+        <div className="dock"><button className="btn gold wide" disabled={!all} onClick={() => onDone(bets)}>{all ? "לסיכום" : "הזן סכום לכולם"}</button></div></>}
+    </main>
+  );
+}
+function Summary({ game, st, readOnly, onNew, onReopen, onPlayer, onHistory, say }) {
+  const nm = (i) => game.players[i].name;
+  const rank = st.order.slice().sort((a, b) => st.totals[b] - st.totals[a]);
+  const pay = settle(st.totals);
+  const share = async () => {
+    const sg = (v) => (v > 0 ? "+" : "") + v + "₪";
+    const text = ["רמי: " + nm(st.over) + " ניצח!", "", ...rank.map((i) => nm(i) + ": \u200e" + sg(st.totals[i])), "", "מי מעביר למי:", ...pay.map((p) => nm(p.from) + " מעביר ל" + nm(p.to) + " " + p.v + "₪")].join("\n");
+    try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); say("הסיכום הועתק."); } } catch (e) { if (e.name !== "AbortError") say("השיתוף לא עבד במכשיר הזה."); }
+  };
+  return (
+    <main className="page">
+      <header className="top"><h1>סיכום</h1><IconBtn d={I.stats} label="היסטוריה" onClick={onHistory} /></header>
+      <div className="champ"><p>ניצח במשחק</p><h1>{nm(st.over)}</h1></div>
+      <section className="board">{rank.map((i) => <button className="fin" key={i} onClick={() => onPlayer(i)}><span className="who"><b>{nm(i)}</b></span><Money v={st.totals[i]} big />
+        <span className="sub">ניקוד {st.scores[i]}{Object.keys(CAT_LABEL).filter((c) => st.money[i][c]).map((c) => <span key={c}>{CAT_LABEL[c]} <Money v={st.money[i][c]} /></span>)}</span></button>)}</section>
+      <section className="panel"><h2>מי מעביר למי</h2>{pay.length ? pay.map((p, k) => <p className="pay" key={k}><span><b>{nm(p.from)}</b> מעביר ל<b>{nm(p.to)}</b></span><b dir="ltr">{p.v}₪</b></p>) : <p className="note">כולם על אפס.</p>}
+        <button className="btn wide" onClick={share}>שתף סיכום</button>
+        {!readOnly && <button className="link" onClick={onReopen}>תיקון עלויות המשחק</button>}</section>
+      <Rounds game={game} st={st} />
+      {!readOnly && <div className="dock"><button className="btn gold wide" onClick={onNew}>משחק חדש</button></div>}
+    </main>
+  );
+}
 
-  // ── Game state ──
-  const [scores, setScores]         = useState([]);
-  const [eliminated, setEliminated] = useState([]);
-  const [pot, setPot]               = useState(0);   // communal pot (circles only)
-  const [personal, setPersonal]     = useState([]);  // per-player personal ledger
-  const [dealer, setDealer]         = useState(0);
-  const [roundNum, setRoundNum]     = useState(1);
-  const [consec, setConsec]         = useState({player:-1,count:0});
-  const [firstWon, setFirstWon]     = useState(false);
-  const [roundHistory, setRoundHistory] = useState([]);
-  const [isDouble, setIsDouble]     = useState(false);
-  const [dealerOrder, setDealerOrder] = useState([]); // סדר חלוקה לפי קלפים // true after a parish round
+// ═══ היסטוריה ═══
+function History({ list, readOnly, onBack, onDelete }) {
+  const [open, setOpen] = useState(null);
+  const [del, setDel] = useState(null);
+  const agg = {};
+  list.forEach((g) => g.players.forEach((p) => {
+    const a = (agg[p.name] ||= { name: p.name, games: 0, wins: 0, total: 0, circles: 0, joker: 0, card: 0, bonuses: 0 });
+    a.games++; a.wins += p.won ? 1 : 0; ["total", "circles", "joker", "card", "bonuses"].forEach((k) => (a[k] += Number(p[k]) || 0));
+  }));
+  const rows = Object.values(agg).sort((a, b) => b.total - a.total);
+  return (
+    <main className="page">
+      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={onBack} /><h1>היסטוריה</h1><span className="sp" /></header>
+      {!rows.length ? <section className="panel"><h2>עוד אין משחקים</h2><p className="note">משחק שמסתיים נשמר כאן אוטומטית, עם המאזן של כל שחקן.</p></section> : <>
+        <section className="panel"><h2>כל הזמנים</h2><div className="scroll"><table className="all"><thead><tr><th>שחקן</th><th>כסף</th><th>נצחונות</th><th>עיגולים</th><th>ג׳וקר</th><th>קלף</th><th>בונוס</th></tr></thead>
+          <tbody>{rows.map((r) => <tr key={r.name}><th scope="row">{r.name}</th><td><Money v={r.total} /></td><td>{r.wins} מתוך {r.games}</td><td>{r.circles}</td><td><Money v={r.joker} /></td><td><Money v={r.card} /></td><td><Money v={r.bonuses} /></td></tr>)}</tbody></table></div></section>
+        <section className="panel"><h2>משחקים</h2>{list.slice().reverse().map((g, k) => <div className="gm" key={histKey(g)}>
+          <button aria-expanded={open === k} onClick={() => setOpen(open === k ? null : k)}><b>{g.winner}</b><span>{g.date} · {g.rounds} סיבובים</span></button>
+          {open === k && <div>{g.players.map((p) => <p key={p.name}><span>{p.name}{p.circles > 0 ? " · " + p.circles + " עיגולים" : ""}</span><Money v={Number(p.total) || 0} /></p>)}
+            {!readOnly && <button className="link red" onClick={() => setDel(g)}>מחיקת המשחק</button>}</div>}</div>)}</section></>}
+      {del && <Confirm title="למחוק את המשחק?" text={"המשחק מ־" + del.date + " יימחק מההיסטוריה ומהמאזן של כולם. אי אפשר לשחזר."} yes="מחק" onClose={() => setDel(null)} onYes={() => { onDelete(del); setDel(null); setOpen(null); }} />}
+    </main>
+  );
+}
 
-  // ── Round modal ──
-  const [modal, setModal]           = useState(null);
-  const [step, setStep]             = useState("winner");
-  const [roundWinner, setRoundWinner] = useState(-1);
-  const [scoreInputs, setScoreInputs] = useState([]);
-  const [scoreIdx, setScoreIdx]     = useState(0);
-  const [jokerActive, setJokerActive] = useState(false);
-  const [jokerOwner, setJokerOwner]   = useState(-1);
-  const [cardFell, setCardFell]       = useState(null); // {receiver, suit}
+const CSS = `
+@import url("https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;800&family=Suez+One&display=swap");
+:root{--felt:#0c3b31;--felt2:#14503f;--line:#2b6a57;--on:#f1f5ee;--on2:#a9cabc;--card:#fbfbf7;--ink:#15211d;--ink2:#5a6a63;--rule:#dfe4db;--red:#b5261f;--green:#0c6b45;--gold:#f0bf4c}
+*{box-sizing:border-box}html,body{margin:0;background:var(--felt)}
+.app{min-height:100vh;min-height:100dvh;background:var(--felt);color:var(--on);font:500 16px/1.45 Rubik,system-ui,sans-serif;direction:rtl;-webkit-tap-highlight-color:transparent;font-variant-numeric:tabular-nums}
+.app button,.app input{font:inherit;color:inherit}.app button{cursor:pointer;border:0;background:none;touch-action:manipulation}
+.app :focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.app h1,.app h2,.app h3,.app p,.app dl,.app dd{margin:0}
+.page{max-width:560px;margin:0 auto;padding:calc(12px + env(safe-area-inset-top)) 16px calc(112px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px}
+h1{font:400 30px/1.15 "Suez One",Rubik,serif}h2{font-size:18px;font-weight:700}h3{font-size:14px}
+.top{display:flex;justify-content:space-between;align-items:center;min-height:52px;gap:8px}.acts{display:flex}.sp{width:44px}
+.icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px;flex:none}
+.sync{font-size:13px;color:var(--on2);display:flex;align-items:center;gap:6px}.sync i{width:8px;height:8px;border-radius:50%;background:var(--gold)}.sync i.on{background:#6fd8a4}
+.facts{display:grid;grid-template-columns:1.4fr 1fr 1fr;border-block:1px solid var(--line);padding:10px 0}.facts div+div{border-inline-start:1px solid var(--line);padding-inline-start:14px}.facts small{display:block;color:var(--on2);font-size:13px}.facts b{font-size:19px;font-weight:700}
+.dbl{background:var(--gold);color:#2b1f00;border-radius:10px;padding:10px 14px;font-weight:700}
+.board,.panel{background:var(--card);color:var(--ink);border-radius:14px}.panel{padding:16px;display:flex;flex-direction:column;gap:12px}
+.board{overflow:hidden}.pr,.fin{width:100%;display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:12px 16px;text-align:start;align-items:center}.pr+.pr,.fin+.fin{border-top:1px solid var(--rule)}
+.who{display:flex;align-items:center;gap:8px;min-width:0}.who b{font-size:18px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.who em{font-style:normal;font-size:12px;font-weight:700;background:var(--felt);color:var(--on);border-radius:6px;padding:2px 7px}
+.sc{justify-self:end;font-size:32px;font-weight:800;line-height:1}
+.track{grid-column:1/-1;height:8px;border-radius:4px;background:var(--rule);position:relative;margin:6px 0 4px}.track i{display:block;height:100%;border-radius:4px;background:var(--felt2);transition:width .5s ease}.track i.hot{background:#c4622a}.track:after{content:"";position:absolute;inset-inline-start:33.77%;top:-4px;bottom:-4px;width:2px;background:var(--ink)}
+.sub{font-size:13px;color:var(--ink2);display:flex;flex-wrap:wrap;gap:2px 12px}.sub u{text-decoration:none;color:var(--red);font-weight:700}
+.money{font-weight:700;white-space:nowrap;unicode-bidi:isolate}.money.up{color:var(--green)}.money.down{color:var(--red)}.money.zero{color:var(--ink2);font-weight:500}.money.big{font-size:22px;font-weight:800}
+.pc{font-weight:700;font-size:14px;border:1px solid #c9d0c6;border-radius:5px;padding:1px 5px;background:#fff;color:var(--ink);unicode-bidi:isolate}.pc.red,.app .red{color:var(--red)}
+.why{color:var(--on);font-size:15px;border-inline-start:3px solid var(--gold);padding-inline-start:12px}.why.in{color:var(--ink)}
+.note{color:var(--ink2);font-size:14px}.lbl{font-size:14px;font-weight:700}.err{color:var(--red);font-weight:700}
+.dock{position:fixed;inset-inline:0;bottom:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px;max-width:560px;margin:0 auto;background:var(--felt);border-top:1px solid var(--line);z-index:5}
+.app .btn{min-height:52px;border-radius:12px;padding:0 20px;font-weight:700;font-size:17px;background:var(--felt);color:var(--on)}.app .btn.wide{flex:1}.app .btn.gold{background:var(--gold);color:#2b1f00}.app .btn.felt{background:var(--felt2)}.app .btn.small{min-height:44px;font-size:15px;padding:0 16px}.app .btn.ghost{background:var(--rule);color:var(--ink)}.app .btn.danger{background:var(--red)}.app .btn:disabled{background:var(--felt2);color:var(--on2);cursor:default}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.app .link{min-height:44px;text-align:start;text-decoration:underline;text-underline-offset:3px;color:var(--felt2);font-weight:500;font-size:15px}.app .link.red{color:var(--red)}
+.pl{display:flex;gap:8px;align-items:center}.app input{min-width:0;border:1px solid #b9c3ba;border-radius:10px;background:#fff;height:48px;padding:0 12px;color:var(--ink);font-size:17px}.pl input{flex:1}.pl .icon{margin-inline-start:-6px;width:40px;color:var(--ink2)}
+.cardbtn{height:48px;min-width:64px;border-radius:10px;border:1px dashed #8d9b91!important;color:var(--ink2)!important}.cardbtn.has{border:0!important}.cardbtn .pc{font-size:19px;padding:9px 9px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}.app .chip{min-height:44px;border-radius:10px;padding:0 14px;background:#e9ede5}.app [aria-pressed=true]{background:var(--felt)!important;color:var(--on)!important}
+.terms{display:flex;flex-direction:column;gap:10px}.trow{display:grid;grid-template-columns:minmax(0,1fr) 78px 78px;gap:8px;align-items:center}.trow input{width:100%;text-align:center;padding:0 4px;font-weight:700}.trow input::placeholder{color:#6f7d75;font-weight:400}.trow.head{font-size:14px;color:var(--ink2);text-align:center;margin-bottom:-6px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c4622a;margin-inline-start:7px;vertical-align:middle}
+.vals{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.vals button,.suits button{min-height:52px;border-radius:10px;background:#e9ede5!important;font-weight:700;font-size:19px}.vals button:disabled,.suits button:disabled{opacity:.3;cursor:default}
+.suits{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.suits button{font-size:28px;line-height:1.1;padding:8px 0}.suits small{display:block;font-size:13px;font-weight:700}
+.winners{display:flex;flex-direction:column;gap:8px}.winners button{min-height:60px;border-radius:12px;background:#e9ede5;padding:0 18px;font-size:20px;font-weight:700;display:flex;justify-content:space-between;align-items:center}.winners small{font-weight:500;color:var(--ink2)}.winners [aria-pressed=true] small{color:var(--on2)}
+.pts{display:flex;flex-direction:column;gap:6px}.pts button{min-height:46px;border-radius:10px;padding:0 14px;display:flex;justify-content:space-between;align-items:center;background:#f0f3ec}.pts b{font-size:19px}.pts b.empty{opacity:.35}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.pad button{min-height:54px;border-radius:12px;background:#e1e7dc;font-size:24px;font-weight:700}.pad button:active{background:#cbd5c6}.app .pad .go{background:var(--felt);color:var(--on);font-size:18px}.app .pad .nd{grid-column:1/-1;font-size:17px;min-height:48px}.pad button:disabled{opacity:.45}
+.tog{display:flex;justify-content:space-between;align-items:center;min-height:56px;text-align:start;gap:12px;padding:0}.tog small{display:block;color:var(--ink2);font-size:14px;font-weight:400}.tog i{width:52px;height:30px;border-radius:15px;background:#b9c3ba;position:relative;flex:none;transition:background .15s}.tog i:after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:inset-inline-start .15s}.tog[aria-checked=true] i{background:var(--green)}.tog[aria-checked=true] i:after{inset-inline-start:25px}
+table{border-collapse:collapse;width:100%}.scroll{overflow-x:auto;margin:0 -16px;padding:0 16px}
+.rounds th,.rounds td{padding:7px 4px;text-align:center;border-bottom:1px solid var(--rule)}.rounds thead th{font-size:13px;font-weight:700}.rounds td small{display:block;font-size:12px;color:var(--ink2);line-height:1.2}.rounds td b{font-size:16px}.rounds .win small{color:var(--green);font-weight:700}.rounds tbody tr{cursor:pointer}.rounds th button{min-width:32px;min-height:40px;color:var(--ink2)}.rounds .par{color:var(--ink2)}
+.circ{display:inline-block;min-width:32px;border:2px solid var(--red);border-radius:16px;padding:0 5px;line-height:1.5;text-align:center}.det td{text-align:start!important;background:#f0f3ec;font-size:14px;padding:10px 12px!important}
+.pre th{text-align:start;font-weight:700;padding:9px 0}.pre td{padding:9px 0 9px 6px}.pre tr+tr{border-top:1px solid var(--rule)}.pre .eq{color:var(--ink2);font-size:14px;text-align:center}.pre .res{text-align:center;white-space:nowrap}.pre .res b{font-size:19px}.pre s{color:var(--ink2);font-size:14px}.pre td:last-child{text-align:end}
+.all th,.all td{padding:9px 10px;text-align:center;white-space:nowrap;border-bottom:1px solid var(--rule)}.all thead th{font-size:13px;color:var(--ink2)}.all th:first-child{text-align:start;padding-inline-start:0}
+.champ{text-align:center;padding:14px 0 6px}.champ p{color:var(--on2)}.champ h1{font-size:52px;color:var(--gold)}
+.pay{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--rule)}.fin .sub{grid-column:1/-1}
+.gm{border-bottom:1px solid var(--rule)}.gm>button{width:100%;min-height:52px;display:flex;justify-content:space-between;align-items:center;padding:0}.gm span{color:var(--ink2);font-size:14px}.gm div p{display:flex;justify-content:space-between;padding:5px 0}
+.veil{position:fixed;inset:0;background:rgba(3,18,14,.66);z-index:20;display:flex;align-items:flex-end;justify-content:center}.sheet{background:var(--card);color:var(--ink);width:100%;max-width:560px;max-height:88vh;overflow:auto;border-radius:18px 18px 0 0;padding:12px 16px calc(20px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;animation:up .2s ease-out}.sheet header{display:flex;justify-content:space-between;align-items:center}
+@keyframes up{from{transform:translateY(30px);opacity:0}}
+.menu button{width:100%;min-height:54px;display:flex;align-items:center;gap:14px;font-size:17px;text-align:start;border-bottom:1px solid var(--rule);padding:0}
+.cats div{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--rule)}.cats .sum{border:0;font-weight:700;align-items:center}.lg p{display:flex;justify-content:space-between;font-size:15px;padding:3px 0}
+.toast{position:fixed;inset-inline:16px;top:calc(12px + env(safe-area-inset-top));z-index:40;max-width:528px;margin:0 auto;background:#fff;color:var(--ink);border-radius:12px;padding:14px 16px;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+.load{min-height:80vh;display:grid;place-items:center;color:var(--on2)}
+@media(prefers-reduced-motion:reduce){.app *{animation:none!important;transition:none!important}}
+`;
 
-  // ── Endgame ──
-  const [egWinner, setEgWinner]     = useState(-1);
-  const [egBets, setEgBets]         = useState({});
-  const [egBetInput, setEgBetInput] = useState("");
-  const [egBetPlayer, setEgBetPlayer] = useState(0);
+// אייקון ומצב מסך מלא כשמוסיפים למסך הבית
+function setupHomeScreen() {
+  if (document.querySelector("link[rel=apple-touch-icon]")) return;
+  const c = document.createElement("canvas"); c.width = c.height = 180;
+  const x = c.getContext("2d"); if (!x) return;
+  x.fillStyle = "#0c3b31"; x.fillRect(0, 0, 180, 180);
+  x.translate(90, 90); x.rotate(-0.14); x.fillStyle = "#fbfbf7"; x.fillRect(-42, -58, 84, 116);
+  x.fillStyle = "#b5261f"; x.textAlign = "center"; x.textBaseline = "middle"; x.font = "800 50px Arial"; x.fillText("51", 0, 4);
+  const add = (t, a) => { const e = document.createElement(t); Object.entries(a).forEach(([k, v]) => e.setAttribute(k, v)); document.head.appendChild(e); };
+  add("link", { rel: "apple-touch-icon", href: c.toDataURL() });
+  add("meta", { name: "apple-mobile-web-app-capable", content: "yes" });
+  add("meta", { name: "apple-mobile-web-app-title", content: "רמי" });
+  add("meta", { name: "theme-color", content: "#0c3b31" });
+  document.querySelector("meta[name=viewport]")?.setAttribute("content", "width=device-width, initial-scale=1, viewport-fit=cover");
+}
 
-  // ── Detail view ──
-  const [viewPlayer, setViewPlayer] = useState(null);
+export default function App() {
+  const [toast, setToast] = useState("");
+  const say = useCallback((t) => setToast(t), []);
+  const { terms, saveTerms, game, history, online, ready, save, editHistory } = useStore(say);
+  const [view, setView] = useState("main"); // main | round | history
+  const [sheet, setSheet] = useState(null);
+  const [player, setPlayer] = useState(null);
+  const startedAt = useRef(null);
+  const readOnly = new URLSearchParams(location.search).has("view");
+  const st = game ? replay(game) : null;
+  const close = useCallback(() => { setSheet(null); setPlayer(null); }, []);
+  const go = (v) => { setSheet(null); setPlayer(null); setView(v); window.scrollTo(0, 0); };
 
-  // ── כולם יכולים לערוך — ללא סיסמה ──────────────────────────────────────
-  const [isManager] = useState(true); // תמיד מנהל
-  const [showPwdModal] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const [allHistory, setAllHistory] = useState([]);
-  const [historyView, setHistoryView] = useState(false);
-  const lastSaveRef = useRef(0);
-  const lastTsRef = useRef(0); // timestamp של עדכון אחרון שנשמר
-
-  // Apply a snapshot from storage
-  function applySnapshot(s) {
-    if(!s) return;
-    if(s.phase!==undefined) setPhase(s.phase);
-    if(s.playerCount!==undefined) setPlayerCount(s.playerCount);
-    if(s.names!==undefined) setNames(s.names);
-    if(s.cards!==undefined) setCards(s.cards);
-    if(s.scores!==undefined) setScores(s.scores);
-    if(s.eliminated!==undefined) setEliminated(s.eliminated);
-    if(s.pot!==undefined) setPot(s.pot);
-    if(s.personal!==undefined) setPersonal(s.personal);
-    if(s.dealer!==undefined) setDealer(s.dealer);
-    if(s.roundNum!==undefined) setRoundNum(s.roundNum);
-    if(s.consec!==undefined) setConsec(s.consec);
-    if(s.firstWon!==undefined) setFirstWon(s.firstWon);
-    if(s.isDouble!==undefined) setIsDouble(s.isDouble);
-    if(s.roundHistory!==undefined) setRoundHistory(s.roundHistory);
-    if(s.dealerOrder!==undefined) setDealerOrder(s.dealerOrder);
-    if(s.egWinner!==undefined) setEgWinner(s.egWinner);
-  }
-
-  // טעינה ראשונית + האזנה בזמן אמת
+  useEffect(() => { try { setupHomeScreen(); } catch {} }, []);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 5000); return () => clearTimeout(t); }, [toast]);
+  // המסך נשאר דלוק בזמן משחק
+  const playing = !!game && !game.finish;
   useEffect(() => {
-    setAllHistory(histLoad());
-    // טען פעם אחת
-    sharedGet(GAME_KEY).then(snap => {
-      if(snap && snap.phase && snap.phase !== 'setup') {
-        lastTsRef.current = snap.ts || 0;
-        applySnapshot(snap);
-      }
-    });
-    // האזן לשינויים — עדכן רק אם ה-timestamp חדש ממה שאנחנו שמרנו
-    const gameRef = ref(db, GAME_KEY);
-    const unsub = onValue(gameRef, (snap) => {
-      if(snap.exists()) {
-        const data = snap.val();
-        if(data.ts && data.ts > lastTsRef.current + 500) {
-          lastTsRef.current = data.ts;
-          applySnapshot(data);
-        }
-      }
-    });
-    const histRef = ref(db, HIST_KEY);
-    const unsubHist = onValue(histRef, (snap) => {
-      if(snap.exists()) setAllHistory(snap.val());
-    });
-    return () => { unsub(); unsubHist(); };
-  }, []);
+    if (!playing) return;
+    let lock, off = false;
+    const ask = () => document.visibilityState === "visible" && navigator.wakeLock?.request("screen").then((l) => { if (off) l.release(); else lock = l; }).catch(() => {});
+    ask(); document.addEventListener("visibilitychange", ask);
+    return () => { off = true; lock?.release?.(); document.removeEventListener("visibilitychange", ask); };
+  }, [playing]);
 
-  const n = playerCount;
-  const pNames = names.slice(0,n);
-  const pCards  = cards.slice(0,n);
-  const activeIdxs = Array.from({length:n},(_,i)=>i).filter(i=>!eliminated[i]);
+  const stamp = () => game.id + "/" + game.rounds.length;
+  const openRound = () => { startedAt.current = stamp(); go("round"); };
+  const saveRound = (r) => {
+    if (startedAt.current !== stamp()) { say("מישהו כבר הזין סיבוב ממכשיר אחר. בדוק את הלוח לפני שמזינים שוב."); return go("main"); }
+    save({ ...game, rounds: [...game.rounds, r] }); go("main");
+  };
+  const dropLast = (enter) => {
+    const next = { ...game, rounds: game.rounds.slice(0, -1) };
+    save(next); startedAt.current = next.id + "/" + next.rounds.length; go(enter ? "round" : "main");
+  };
+  const finish = (bets) => {
+    const ts = Date.now(), g = { ...game, finish: { bets, ts } }, s = replay(g);
+    save(g);
+    const rec = { gameId: g.id, date: new Date(ts).toLocaleDateString("he-IL"), dateTs: ts, winner: g.players[s.over].name, rounds: g.rounds.length, potTotal: s.pot,
+      players: g.players.map((p, i) => ({ name: p.name, total: s.totals[i], circles: i === s.over ? 0 : s.circles[i], joker: s.money[i].joker, card: s.money[i].card, bonuses: s.money[i].streak + s.money[i].first, gameBet: s.money[i].game, finalScore: s.scores[i], won: i === s.over })) };
+    editHistory({ add: rec }); go("main");
+  };
+  const reopen = () => { editHistory({ del: String(game.id) }); save({ ...game, finish: null }); };
+  const shareView = async () => {
+    const url = location.origin + location.pathname + "?view";
+    try { if (navigator.share) await navigator.share({ title: "רמי", url }); else { await navigator.clipboard.writeText(url); say("קישור הצפייה הועתק."); } } catch (e) { if (e.name !== "AbortError") say("הקישור לצפייה: " + url); }
+    close();
+  };
+  const lastParish = game?.rounds[game.rounds.length - 1]?.parish;
 
-  // ── START GAME ──────────────────────────────────────────────────────────────
-  function startGame() {
-    if (pNames.some(nm=>!nm.trim())) return alert("נא להזין שמות לכל השחקנים");
-    if (new Set(pNames.map(x=>x.trim().toLowerCase())).size!==n) return alert("שמות חייבים להיות שונים");
-    // סדר חלוקה: ממיין לפי ערך הקלף (אס=1 הכי נמוך), שחקן ללא קלף בסוף
-    const order = Array.from({length:n},(_,i)=>i).sort((a,b)=>{
-      const va = pCards[a] ? VALUE_SCORES[pCards[a].val] : 999;
-      const vb = pCards[b] ? VALUE_SCORES[pCards[b].val] : 999;
-      return va - vb;
-    });
-    const fd = order[0]; // הראשון בסדר מתחיל לחלק
-    setDealerOrder(order);
-    setScores(Array(n).fill(0));
-    setEliminated(Array(n).fill(false));
-    setPot(0);
-    setPersonal(Array(n).fill(null).map(blankPersonal));
-    setDealer(fd);
-    setRoundNum(1);
-    setConsec({player:-1,count:0});
-    setFirstWon(false);
-    setIsDouble(false);
-    setRoundHistory([]);
-    setPhase("game");
-  }
+  let body;
+  if (view === "history") body = <History list={history} readOnly={readOnly} onBack={() => go("main")} onDelete={(g) => editHistory({ del: histKey(g) })} />;
+  else if (!game && !ready) body = <p className="load">טוען את המשחק…</p>;
+  else if (!game) body = readOnly ? <main className="page"><header className="top"><h1>רמי</h1></header><p className="why">אין כרגע משחק פעיל. המסך יתעדכן לבד כשיתחיל משחק.</p></main>
+    : <Setup terms={terms} history={history} online={online} onHistory={() => go("history")} onStart={(g, t) => { saveTerms(t); save(g); go("main"); }} />;
+  else if (game.finish) body = <Summary game={game} st={st} readOnly={readOnly} say={say} onHistory={() => go("history")} onPlayer={setPlayer} onReopen={reopen} onNew={() => { save(null); go("main"); }} />;
+  else if (st.over !== null) body = <Finish key={game.rounds.length} game={game} st={st} readOnly={readOnly} onDone={finish} onUndo={() => dropLast(true)} />;
+  else if (view === "round" && !readOnly) body = <RoundEntry key={startedAt.current} game={game} st={st} onClose={() => go("main")} onSave={saveRound} />;
+  else body = <Board game={game} st={st} readOnly={readOnly} online={online} onRound={openRound} onParish={() => setSheet("parish")} onMenu={() => setSheet("menu")} onHistory={() => go("history")} onPlayer={setPlayer} />;
 
-  // ── PARISH (פריש) ────────────────────────────────────────────────────────────
-  function doParish() {
-    const order = dealerOrder.filter(i=>!eliminated[i]);
-    const idx = order.indexOf(dealer);
-    const d = order[(idx+1) % order.length];
-    setDealer(d);
-    setIsDouble(true);
-    setRoundHistory(prev=>[...prev,{
-      round:roundNum, winner:-1, parish:true,
-      cols:Array.from({length:n},(_,i)=>({score:scores[i],added:null,circles:0})),
-    }]);
-    setRoundNum(r=>r+1);
-  }
-
-  // ── OPEN ROUND ──────────────────────────────────────────────────────────────
-  function openRound() {
-    setRoundWinner(-1);
-    setScoreInputs(activeIdxs.map(i=>({idx:i,didntDrop:false,pts:""})));
-    setScoreIdx(0);
-    setJokerActive(false);
-    setJokerOwner(-1);
-    setCardFell(null);
-    setStep("winner");
-    setModal("round");
-  }
-
-  // ── PROCESS ROUND ────────────────────────────────────────────────────────────
-  function processRound() {
-    const W = roundWinner;
-    const scoresBefore = [...scores]; // snapshot BEFORE any changes
-    let ns  = [...scores];
-    let ne  = [...eliminated];
-    let np  = [...personal].map(p=>({...p,roundLog:[...p.roundLog]}));
-    let newPot = pot;
-    const still = Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]);
-
-    // 1. Apply raw scores (×2 if after parish)
-    const mult = isDouble ? 2 : 1;
-    scoreInputs.forEach(({idx,didntDrop,pts})=>{
-      if(idx===W) return;
-      const add = (didntDrop?100:(parseInt(pts)||0)) * mult;
-      ns[idx] += add;
-      if(ns[idx] < 2) ns[idx] = 2; // מינימום 2, רק המנצח יכול להיות על 0
-    });
-    setIsDouble(false);
-
-    // 2. First win bonus (personal)
-    if(!firstWon){
-      setFirstWon(true);
-      still.forEach(i=>{
-        if(i!==W){
-          np[i].firstWin-=50;
-          np[i].roundLog.push({round:roundNum,label:"תשלום ניצחון ראשון",val:-50});
-        } else {
-          const gain=50*(still.length-1);
-          np[i].firstWin+=gain;
-          np[i].roundLog.push({round:roundNum,label:"בונוס ניצחון ראשון",val:gain});
-        }
-      });
-    }
-
-    // 3. Consecutive wins (personal)
-    const nc = consec.player===W
-      ? {player:W,count:consec.count+1}
-      : {player:W,count:1};
-    setConsec(nc);
-    if(nc.count>=3){
-      const b = nc.count===3?50:100;
-      still.forEach(i=>{
-        if(i!==W){
-          np[i].consec-=b;
-          np[i].roundLog.push({round:roundNum,label:`תשלום ${nc.count} רצופים`,val:-b});
-        } else {
-          const gain=b*(still.length-1);
-          np[i].consec+=gain;
-          np[i].roundLog.push({round:roundNum,label:`בונוס ${nc.count} רצופים`,val:gain});
-        }
-      });
-    }
-
-    // 4. Joker — always goes to round winner
-    if(jokerActive){
-      still.forEach(i=>{
-        if(i!==W){
-          np[i].joker-=100;
-          np[i].roundLog.push({round:roundNum,label:`ג'וקר ל${pNames[W]}`,val:-100});
-        } else {
-          const gain=100*(still.length-1);
-          np[i].joker+=gain;
-          np[i].roundLog.push({round:roundNum,label:"ג'וקר חופשי",val:gain});
-        }
-      });
-    }
-
-    // 5. Card fell (personal)
-    // שחקן ללא קלף מוגדר לא משתתף — לא משלם ולא מקבל
-    if(cardFell?.receiver!=null && cardFell?.suit){
-      const recv = cardFell.receiver;
-      const myCard = pCards[recv];
-      if(myCard){
-        const redSuits = ["♦","♥"], blackSuits = ["♠","♣"];
-        const isExact = cardFell.suit===myCard.suit;
-        const sameColor = (redSuits.includes(cardFell.suit)&&redSuits.includes(myCard.suit)) ||
-                          (blackSuits.includes(cardFell.suit)&&blackSuits.includes(myCard.suit));
-        let lbl="";
-        // רק שחקנים שיש להם קלף מוגדר משתתפים
-        still.filter(i=>i!==recv && pCards[i]!=null).forEach(i=>{
-          let amt, lbl;
-          if(isExact){
-            amt = cardBets[Math.min(i,recv)][Math.max(i,recv)]||150;
-            lbl="בינגו! קלף מדויק";
-          } else if(sameColor){
-            amt = 100;
-            lbl="אותו צבע!";
-          } else {
-            amt = 50;
-            lbl="צבע שונה";
-          }
-          np[i].card-=amt;
-          np[recv].card+=amt;
-          np[i].roundLog.push({round:roundNum,label:`${lbl} ל${pNames[recv]}`,val:-amt});
-          np[recv].roundLog.push({round:roundNum,label:`${lbl} מ${pNames[i]}`,val:amt});
-        });
-      }
-    }
-
-    // 6. עיגולים
-    const circleCount = Array(n).fill(0);
-    const didCircle = Array(n).fill(false);
-    const active = () => Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]&&i!==W);
-    const allActivePlayers = Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]);
-
-    // ── חוק 51 (קודם!) ──
-    // אם יש 2+ שחקנים שהיו מתחת ל-51 לפני הסיבוב → עיגול חובה
-    const under51before = allActivePlayers.filter(i=>scoresBefore[i]<51);
-    const has51Rule = under51before.length>=2;
-
-    if(has51Rule){
-      // עוגלים לגבוה מבין מי שהיה מתחת ל-51, לפי ניקודם אחרי הסיבוב
-      const hi51 = Math.max(...under51before.map(i=>ns[i]));
-      const over51 = allActivePlayers.filter(i=>i!==W&&ns[i]>=51);
-      over51.forEach(i=>{
-        ns[i] = hi51;
-        newPot+=50;
-        circleCount[i]++;
-        didCircle[i]=true;
-        np[i].circles-=50;
-        np[i].roundLog.push({round:roundNum,label:`עיגול חובה ל-${hi51} → קופה`,val:-50});
-      });
-    } else {
-      // ── חוק 151 (רק אם אין חוק 51) ──
-      const everyoneOver = allActivePlayers.every(i=>i===W||ns[i]>=151);
-      if(everyoneOver && allActivePlayers.length>1){
-        allActivePlayers.forEach(i=>{ if(i!==W) ne[i]=true; });
-      } else {
-        for(let iter=0;iter<20;iter++){
-          const over151 = active().filter(i=>ns[i]>=151);
-          if(over151.length===0) break;
-          const under151 = active().filter(i=>ns[i]<151);
-          if(under151.length===0){ active().forEach(i=>{ if(i!==W) ne[i]=true; }); break; }
-          const player = over151[0];
-          const hi = Math.max(2, ...under151.map(j=>ns[j]));
-          ns[player]=hi; newPot+=50; circleCount[player]++; didCircle[player]=true;
-          np[player].circles-=50;
-          np[player].roundLog.push({round:roundNum,label:`עיגול ל-${hi} → קופה`,val:-50});
-        }
-      }
-    }
-
-    // 7. Build round history row
-    const histRow = {
-      round: roundNum,
-      winner: W,
-      pot: newPot,
-      isDouble: mult===2,
-      scoresBefore: [...scoresBefore], // שמירת ניקוד לפני הסיבוב לצורך undo
-      cols: Array.from({length:n},(_,i)=>{
-        if(ne[i]&&!didCircle[i]&&scoresBefore[i]===scores[i]&&i!==W) return {score:ns[i],added:null,circles:0};
-        if(i===W) return {score:ns[i],added:0,won:true,circles:circleCount[i]||0};
-        const si=scoreInputs.find(x=>x.idx===i);
-        const rawAdd = si?.didntDrop?100:(parseInt(si?.pts)||0);
-        return {
-          score:ns[i],
-          added: rawAdd*mult,
-          didntDrop:si?.didntDrop||false,
-          circles:circleCount[i]||0,
-        };
-      }),
-    };
-
-    // 8. Next dealer — לפי סדר הקלפים שהורמו, מדלג על מי שהוסר
-    const nextDealer = (currentDealer) => {
-      const order = dealerOrder.filter(i=>!ne[i]);
-      if(order.length===0) return currentDealer;
-      const idx = order.indexOf(currentDealer);
-      return order[(idx+1) % order.length];
-    };
-    const d = nextDealer(dealer);
-
-    setScores(ns);setEliminated(ne);setPot(newPot);setPersonal(np);setDealer(d);
-    setRoundHistory(prev=>[...prev,histRow]);
-    setRoundNum(r=>r+1);
-    setModal(null);
-
-    // שמירה מפורשת עם הערכים הנכונים
-    sharedSet(GAME_KEY, {
-      phase, playerCount, names, cards, egWinner,
-      scores:ns, eliminated:ne, pot:newPot, personal:np, dealer:d,
-      roundNum:roundNum+1, consec:nc, firstWon:!firstWon?true:firstWon,
-      isDouble:false, roundHistory:[...roundHistory,histRow], dealerOrder,
-      ts:Date.now(),
-    });
-
-    const rem=Array.from({length:n},(_,i)=>i).filter(i=>!ne[i]);
-    if(rem.length===1){
-      setTimeout(()=>{
-        setEgWinner(rem[0]);
-        setEgBets(Object.fromEntries(Array.from({length:n},(_,i)=>[i,0])));
-        setEgBetInput(""); setEgBetPlayer(0);
-        setModal("endgame");
-      },300);
-    }
-
-    // שמירה ל-Firebase
-    const ts = Date.now();
-    lastTsRef.current = ts;
-    sharedSet(GAME_KEY, {
-      phase, playerCount, names, cards, egWinner,
-      scores:ns, eliminated:ne, pot:newPot, personal:np, dealer:d,
-      roundNum:roundNum+1, consec:nc, firstWon:true,
-      isDouble:false, roundHistory:[...roundHistory,histRow], dealerOrder,
-      ts,
-    });
-  }
-
-  function finishGame() {
-    const np=[...personal].map(p=>({...p,roundLog:[...p.roundLog]}));
-    const payers = Array.from({length:n},(_,i)=>i).filter(i=>i!==egWinner);
-    const totalBetsVal = payers.reduce((s,i)=>s+(parseInt(egBets[i])||0),0);
-    payers.forEach(i=>{
-      const bet=parseInt(egBets[i])||0;
-      np[i].gameBet-=bet;
-      np[i].roundLog.push({round:"סוף",label:"עלות משחק",val:-bet});
-    });
-    // Save to cross-game history
-    const winnerCirclesRefund = Math.abs(np[egWinner].circles); // כמה שילם לקופה
-    np[egWinner].circles = 0;
-    np[egWinner].roundLog = np[egWinner].roundLog.filter(e=>!e.label.includes("עיגול"));
-    // המנצח מקבל את הקופה פחות העיגולים שלו (שמוחזרים לו דרך הביטול)
-    const potAfterWinnerRefund = pot - winnerCirclesRefund;
-    np[egWinner].gameBet += totalBetsVal + potAfterWinnerRefund;
-    // נדרס את הרשומה הקודמת
-    const lastLog = np[egWinner].roundLog.findIndex(e=>e.label==="קופה + עלויות");
-    if(lastLog!==-1) np[egWinner].roundLog.splice(lastLog,1);
-    np[egWinner].roundLog.push({round:"סוף",label:"קופה + עלויות",val:totalBetsVal+potAfterWinnerRefund});
-
-    // Save to cross-game history — circles from np (already zeroed for winner)
-    const gameRecord = {
-      date: new Date().toLocaleDateString("he-IL"),
-      dateTs: Date.now(),
-      winner: names[egWinner],
-      players: Array.from({length:n},(_,i)=>({
-        name: names[i],
-        total: personalTotal(np[i]),
-        circles: i===egWinner ? 0 : Math.abs(np[i].circles/50), // מספר עיגולים
-        joker: np[i].joker,
-        card: np[i].card,
-        bonuses: np[i].consec+np[i].firstWin,
-        gameBet: np[i].gameBet,
-        finalScore: scores[i],
-        won: i===egWinner,
-      })),
-      rounds: roundNum-1,
-      potTotal: pot,
-    };
-    const newHistory = [...allHistory, gameRecord];
-    setAllHistory(newHistory);
-    histSave(newHistory); // שמירה קבועה ב-localStorage
-    sharedSet(HIST_KEY, newHistory); // גם shared לסינכרון
-
-    setPersonal(np);
-    setPhase("summary");
-    setModal(null);
-  }
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // HISTORY SCREEN
-  // ══════════════════════════════════════════════════════════════════════════
-  if(historyView) {
-    // Aggregate by player name
-    const playerStats = {};
-    allHistory.forEach(game=>{
-      game.players.forEach(p=>{
-        if(!playerStats[p.name]) playerStats[p.name]={name:p.name,games:0,wins:0,totalMoney:0,circles:0,joker:0,card:0,bonuses:0};
-        const ps=playerStats[p.name];
-        ps.games++; ps.wins+=p.won?1:0; ps.totalMoney+=p.total;
-        ps.circles+=p.circles; ps.joker+=p.joker; ps.card+=p.card; ps.bonuses+=p.bonuses;
-      });
-    });
-    const players = Object.values(playerStats).sort((a,b)=>b.totalMoney-a.totalMoney);
-
-    return (
-      <div style={{minHeight:"100vh",background:C.bg,direction:"rtl",fontFamily:"'Segoe UI',sans-serif",padding:14,paddingBottom:40}}>
-        <div style={{maxWidth:600,margin:"0 auto"}}>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"14px 0 16px"}}>
-            <h1 style={{color:C.text,fontSize:20,fontWeight:900,margin:0}}>📊 היסטוריה</h1>
-            <button onClick={()=>setHistoryView(false)} style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:14}}>← חזור</button>
-          </div>
-
-          {/* All-time player stats */}
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:18,overflow:"hidden",marginBottom:16}}>
-            <div style={{padding:"10px 14px",background:C.card,borderBottom:`1px solid ${C.border}`,color:C.text,fontWeight:700,fontSize:14}}>
-              🏅 סיכום שחקנים — כל הזמנים
-            </div>
-            <div style={{overflowX:"auto"}}>
-              <table style={{borderCollapse:"collapse",width:"100%",minWidth:480}}>
-                <thead>
-                  <tr style={{background:C.card}}>
-                    {["שחקן","משחקים","נצחונות","כסף","עיגולים","ג׳וקר","קלף","בונוס"].map(h=>(
-                      <th key={h} style={{padding:"8px 8px",color:C.muted,fontSize:11,fontWeight:600,textAlign:"center",borderBottom:`1px solid ${C.border}`}}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {players.map((p,pi)=>(
-                    <tr key={p.name} style={{borderTop:`1px solid ${C.border}`,background:pi===0?"rgba(251,191,36,0.05)":"transparent"}}>
-                      <td style={{padding:"9px 8px",fontWeight:700,color:pi===0?"#fbbf24":C.text,fontSize:13}}>{pi===0?"🏆":""}{p.name}</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",color:C.muted,fontSize:13}}>{p.games}</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",color:C.green,fontSize:13,fontWeight:700}}>{p.wins}</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",fontSize:13,fontWeight:800,color:p.totalMoney>=0?C.green:C.red}}>{p.totalMoney>=0?"+":""}{p.totalMoney}₪</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",color:C.red,fontSize:13}}>{p.circles>0?`🔴${p.circles}`:"—"}</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",fontSize:12,color:p.joker>=0?C.green:C.red}}>{p.joker>=0?"+":""}{p.joker}₪</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",fontSize:12,color:p.card>=0?C.green:C.red}}>{p.card>=0?"+":""}{p.card}₪</td>
-                      <td style={{padding:"9px 8px",textAlign:"center",fontSize:12,color:p.bonuses>=0?C.green:C.red}}>{p.bonuses>=0?"+":""}{p.bonuses}₪</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Game by game */}
-          <div style={{color:C.text,fontWeight:700,fontSize:14,marginBottom:10}}>📅 לפי משחקים</div>
-          {[...allHistory].reverse().map((game,gi)=>{
-            const realIdx = allHistory.length-1-gi;
-            return (
-            <div key={gi} style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:16,marginBottom:10,overflow:"hidden"}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 14px",background:C.card,borderBottom:`1px solid ${C.border}`}}>
-                <div>
-                  <span style={{color:"#fbbf24",fontWeight:700,fontSize:14}}>🏆 {game.winner}</span>
-                  <span style={{color:C.muted,fontSize:12,marginRight:8}}>{game.rounds} סיבובים</span>
-                </div>
-                <div style={{display:"flex",alignItems:"center",gap:8}}>
-                  <span style={{color:C.muted,fontSize:12}}>{game.date}</span>
-                  <button onClick={()=>{
-                    if(!window.confirm("למחוק משחק זה?")) return;
-                    const updated=allHistory.filter((_,idx)=>idx!==realIdx);
-                    setAllHistory(updated);
-                    histSave(updated);
-                    sharedSet(HIST_KEY,updated);
-                  }} style={{
-                    background:"rgba(239,68,68,0.15)",border:"1px solid #ef4444",
-                    borderRadius:8,padding:"4px 10px",color:C.red,
-                    fontSize:12,cursor:"pointer",fontWeight:700,
-                  }}>מחק</button>
-                </div>
-              </div>
-              <div style={{overflowX:"auto"}}>
-                <table style={{borderCollapse:"collapse",width:"100%"}}>
-                  <thead>
-                    <tr>
-                      {["שחקן","כסף","עיגולים","ג׳וקר","קלף"].map(h=>(
-                        <th key={h} style={{padding:"6px 8px",color:C.muted,fontSize:11,textAlign:"center"}}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {game.players.map((p,pi)=>(
-                      <tr key={pi} style={{borderTop:`1px solid ${C.border}`,background:p.won?"rgba(251,191,36,0.04)":"transparent"}}>
-                        <td style={{padding:"7px 8px",fontWeight:700,color:p.won?"#fbbf24":C.text,fontSize:13}}>{p.won?"🏆":""}{p.name}</td>
-                        <td style={{padding:"7px 8px",textAlign:"center",fontWeight:800,fontSize:13,color:p.total>=0?C.green:C.red}}>{p.total>=0?"+":""}{p.total}₪</td>
-                        <td style={{padding:"7px 8px",textAlign:"center",color:C.red,fontSize:12}}>{p.circles>0?`🔴${p.circles}`:"—"}</td>
-                        <td style={{padding:"7px 8px",textAlign:"center",fontSize:12,color:p.joker>=0?C.green:C.red}}>{p.joker>=0?"+":""}{p.joker}₪</td>
-                        <td style={{padding:"7px 8px",textAlign:"center",fontSize:12,color:p.card>=0?C.green:C.red}}>{p.card>=0?"+":""}{p.card}₪</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          );
-          })}
-          {allHistory.length===0&&<div style={{textAlign:"center",color:C.muted,padding:40}}>אין משחקים שמורים עדיין</div>}
-        </div>
-      </div>
-    );
-  }
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // SETUP SCREEN
-  // ══════════════════════════════════════════════════════════════════════════
-  if(phase==="setup") return (
-    <div style={{minHeight:"100vh",background:C.bg,direction:"rtl",fontFamily:"'Segoe UI',sans-serif",padding:16,paddingBottom:40}}>
-      <div style={{maxWidth:480,margin:"0 auto"}}>
-        <div style={{textAlign:"center",padding:"20px 0 14px"}}>
-          <div style={{fontSize:48}}>🃏</div>
-          <h1 style={{color:C.text,fontSize:24,fontWeight:900,margin:"6px 0 0"}}>רמי</h1>
-          <div style={{display:"flex",gap:8,justifyContent:"center",marginTop:10}}>
-            <button onClick={()=>isManager?leaveManager():setShowPwdModal(true)} style={{
-              background:isManager?"rgba(34,197,94,0.15)":C.card,
-              border:`1px solid ${isManager?C.green:C.border}`,
-              borderRadius:10,padding:"6px 14px",
-              color:isManager?C.green:C.muted,fontSize:12,fontWeight:700,cursor:"pointer",
-            }}>{isManager?"✓ מנהל":"צופה"}</button>
-            <button onClick={()=>setHistoryView(true)} style={{
-              background:C.card,border:`1px solid ${C.border}`,
-              borderRadius:10,padding:"6px 14px",
-              color:C.muted,fontSize:12,fontWeight:700,cursor:"pointer",
-            }}>📊 היסטוריה</button>
-          </div>
-        </div>
-
-        {/* Player count */}
-        <div style={{display:"flex",gap:10,marginBottom:16,justifyContent:"center"}}>
-          {[4,5].map(c=>(
-            <button key={c} onClick={()=>setPlayerCount(c)} style={{
-              background:playerCount===c?C.accent:C.card,
-              border:`1px solid ${playerCount===c?C.accent:C.border}`,
-              borderRadius:12,padding:"10px 28px",color:C.text,fontSize:17,fontWeight:700,cursor:"pointer",
-            }}>{c} שחקנים</button>
-          ))}
-        </div>
-
-        {/* Players */}
-        <div style={{display:"flex",flexDirection:"column",gap:10,marginBottom:16}}>
-          {Array.from({length:n},(_,i)=>i).map(i=>{
-            const takenVals=cards.slice(0,n).filter((_,j)=>j!==i&&cards[j]).map(c=>c.val);
-            return (
-              <div key={i} style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:16,padding:"12px 14px"}}>
-                <div style={{color:C.muted,fontSize:11,marginBottom:6}}>שחקן {i+1}</div>
-                <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                  <input value={names[i]} onChange={e=>{const a=[...names];a[i]=e.target.value;setNames(a);}}
-                    style={{flex:1,background:C.bg,border:`1px solid ${C.border}`,borderRadius:10,padding:"9px 13px",color:C.text,fontSize:16,outline:"none"}}
-                  />
-                  <button onClick={()=>setEditingCard(editingCard===i?null:i)} style={{
-                    background:cards[i]?C.surface:C.bg,border:`1px solid ${cards[i]?C.accent:C.border}`,
-                    borderRadius:10,padding:"9px 12px",
-                    color:cards[i]?SUIT_COLORS[cards[i].suit]:C.muted,
-                    fontSize:15,fontWeight:700,cursor:"pointer",minWidth:68,
-                  }}>{cards[i]?`${cards[i].val}${cards[i].suit}`:"קלף"}</button>
-                </div>
-                {editingCard===i&&(
-                  <div style={{marginTop:10,background:C.surface,borderRadius:12,padding:14,border:`1px solid ${C.borderLight}`}}>
-                    <CardPicker value={cards[i]} takenValues={takenVals}
-                      playerName={names[i]||`שחקן ${i+1}`}
-                      onChange={c=>{const a=[...cards];a[i]=c;setCards(a);setEditingCard(null);}}
-                    />
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Bet settings per player */}
-        <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:16,padding:14,marginBottom:18}}>
-          <div style={{color:C.text,fontWeight:700,fontSize:14,marginBottom:2}}>💰 הגדרות סכומים</div>
-          <div style={{color:C.muted,fontSize:12,marginBottom:12}}>עיגול = סכום לעיגול · בינגו = קלף מדויק (50₪ צבע שונה / 100₪ אותו צבע / בינגו = סכום מוגדר)</div>
-          <div style={{display:"flex",flexDirection:"column",gap:8}}>
-            {Array.from({length:n},(_,i)=>i).map(i=>{
-              const isExpanded = expandedPlayer===i;
-              return (
-                <div key={i}>
-                  <button onClick={()=>{
-                    setExpandedPlayer(isExpanded?null:i);
-                    setSelectedRivals([]);
-                    setBetEditField(null);
-                    setBetInput("");
-                  }} style={{
-                    width:"100%",background:isExpanded?C.borderLight:C.card,
-                    border:`1px solid ${isExpanded?C.accent:C.border}`,
-                    borderRadius:12,padding:"12px 14px",cursor:"pointer",
-                    display:"flex",justifyContent:"space-between",alignItems:"center",
-                  }}>
-                    <span style={{color:C.text,fontWeight:700,fontSize:15}}>{names[i]||`שחקן ${i+1}`}</span>
-                    <span style={{color:C.muted,fontSize:12}}>{isExpanded?"▲":"▼"}</span>
-                  </button>
-
-                  {isExpanded&&(
-                    <div style={{background:C.card,border:`1px solid ${C.accent}`,borderRadius:12,padding:14,marginTop:4}}>
-                      {/* הצג סכומים קיימים */}
-                      {Array.from({length:n},(_,j)=>j).filter(j=>j!==i).some(j=>
-                        circleBets[i][j]!==50||cardBets[i][j]!==150
-                      )&&(
-                        <div style={{marginBottom:12}}>
-                          <div style={{color:C.muted,fontSize:12,marginBottom:6}}>סכומים מוגדרים:</div>
-                          {Array.from({length:n},(_,j)=>j).filter(j=>j!==i&&(circleBets[i][j]!==50||cardBets[i][j]!==150)).map(j=>(
-                            <div key={j} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:`1px solid ${C.border}`}}>
-                              <span style={{color:C.text,fontSize:13}}>{names[j]||`שחקן ${j+1}`}</span>
-                              <span style={{color:C.muted,fontSize:13}}>
-                                עיגול: <span style={{color:C.amber,fontWeight:700}}>{circleBets[i][j]}₪</span>
-                                {" · "}בינגו: <span style={{color:C.accent,fontWeight:700}}>{cardBets[i][j]}₪</span>
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* בחר יריב חדש — רק אם טרם הוגדר */}
-                      <div style={{color:C.muted,fontSize:12,marginBottom:8}}>הגדר סכום מול יריב:</div>
-                      <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:14}}>
-                        {Array.from({length:n},(_,j)=>j).filter(j=>j!==i).map(j=>{
-                          const sel = selectedRivals.includes(j);
-                          // אם כבר הוגדר מהצד האחר (j→i) — הצג כקריאה בלבד
-                          const alreadySet = Math.min(i,j)<Math.max(i,j) ?
-                            (circleBets[Math.min(i,j)][Math.max(i,j)]!==50||cardBets[Math.min(i,j)][Math.max(i,j)]!==50) : false;
-                          return (
-                            <button key={j} onClick={()=>{
-                              setSelectedRivals(r=>sel?r.filter(x=>x!==j):[...r,j]);
-                              setBetEditField(null); setBetInput("");
-                            }} style={{
-                              background:sel?C.accent:C.surface,
-                              border:`1px solid ${sel?C.accent:C.border}`,
-                              borderRadius:10,padding:"8px 14px",
-                              color:C.text,fontSize:14,fontWeight:600,cursor:"pointer",
-                            }}>{names[j]||`שחקן ${j+1}`}</button>
-                          );
-                        })}
-                      </div>
-
-                      {selectedRivals.length>0&&(
-                        <>
-                          {/* Show current values */}
-                          <div style={{background:C.surface,borderRadius:10,padding:"10px 12px",marginBottom:12}}>
-                            {selectedRivals.map(j=>(
-                              <div key={j} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:`1px solid ${C.card}`}}>
-                                <span style={{color:C.muted,fontSize:13}}>מול {names[j]||`שחקן ${j+1}`}</span>
-                                <span style={{color:C.text,fontSize:13}}>
-                                  עיגול: <span style={{color:C.amber,fontWeight:700}}>{circleBets[i][j]}₪</span>
-                                  {" · "}בינגו: <span style={{color:C.accent,fontWeight:700}}>{cardBets[i][j]}₪</span>
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-
-                          {/* Field buttons */}
-                          <div style={{display:"flex",gap:8,marginBottom:12}}>
-                            <button onClick={()=>{
-                              setBetEditField("circle");
-                              setBetInput(String(circleBets[i][selectedRivals[0]]||50));
-                            }} style={{
-                              flex:1,background:betEditField==="circle"?C.amber:C.surface,
-                              border:`1px solid ${betEditField==="circle"?C.amber:C.border}`,
-                              borderRadius:10,padding:"10px",cursor:"pointer",
-                              color:betEditField==="circle"?"#000":C.text,fontWeight:700,fontSize:14,
-                            }}>🔄 עיגול</button>
-                            <button onClick={()=>{
-                              setBetEditField("card");
-                              setBetInput(String(cardBets[i][selectedRivals[0]]||50));
-                            }} style={{
-                              flex:1,background:betEditField==="card"?C.accent:C.surface,
-                              border:`1px solid ${betEditField==="card"?C.accent:C.border}`,
-                              borderRadius:10,padding:"10px",cursor:"pointer",
-                              color:C.text,fontWeight:700,fontSize:14,
-                            }}>🎯 בינגו</button>
-                          </div>
-
-                          {betEditField&&(
-                            <>
-                              <Numpad
-                                value={betInput}
-                                label={`${betEditField==="circle"?"עלות עיגול":"עלות קלף"} — ${names[i]} מול ${selectedRivals.map(j=>names[j]).join(", ")}`}
-                                onChange={setBetInput}
-                                onConfirm={()=>{
-                                  const v=parseInt(betInput)||50;
-                                  if(betEditField==="circle"){
-                                    const nb=circleBets.map(r=>[...r]);
-                                    selectedRivals.forEach(j=>{nb[i][j]=v;nb[j][i]=v;});
-                                    setCircleBets(nb);
-                                  } else {
-                                    const nb=cardBets.map(r=>[...r]);
-                                    selectedRivals.forEach(j=>{nb[i][j]=v;nb[j][i]=v;});
-                                    setCardBets(nb);
-                                  }
-                                  setBetEditField(null); setBetInput("");
-                                }}
-                              />
-                              <button onClick={()=>{
-                                const v=parseInt(betInput)||50;
-                                if(betEditField==="circle"){
-                                  const nb=circleBets.map(r=>[...r]);
-                                  selectedRivals.forEach(j=>{nb[i][j]=v;nb[j][i]=v;});
-                                  setCircleBets(nb);
-                                } else {
-                                  const nb=cardBets.map(r=>[...r]);
-                                  selectedRivals.forEach(j=>{nb[i][j]=v;nb[j][i]=v;});
-                                  setCardBets(nb);
-                                }
-                                setBetEditField(null); setBetInput("");
-                              }} style={{width:"100%",marginTop:10,background:`linear-gradient(135deg,${C.accent},#0369a1)`,border:"none",borderRadius:12,padding:13,color:"#fff",fontWeight:800,fontSize:15,cursor:"pointer"}}>שמור</button>
-                            </>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        <button onClick={startGame} style={{
-          width:"100%",background:`linear-gradient(135deg,${C.accent},#0369a1)`,
-          border:"none",borderRadius:14,padding:16,color:"#fff",fontSize:18,fontWeight:800,cursor:"pointer",
-        }}>🚀 התחל משחק</button>
-      </div>
-    </div>
-  );
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // PLAYER DETAIL SCREEN
-  // ══════════════════════════════════════════════════════════════════════════
-  if(viewPlayer!==null && phase!=="setup") {
-    const p = personal[viewPlayer];
-    const total = personalTotal(p);
-    // group roundLog by round
-    const byRound = {};
-    p.roundLog.forEach(e=>{
-      const k=String(e.round);
-      if(!byRound[k]) byRound[k]=[];
-      byRound[k].push(e);
-    });
-    return (
-      <div style={{minHeight:"100vh",background:C.bg,direction:"rtl",fontFamily:"'Segoe UI',sans-serif",padding:16,paddingBottom:40}}>
-        <div style={{maxWidth:480,margin:"0 auto"}}>
-          <button onClick={()=>setViewPlayer(null)} style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:15,marginBottom:10,padding:0}}>← חזור</button>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
-            <div>
-              <h2 style={{color:C.text,fontSize:21,fontWeight:900,margin:0}}>{pNames[viewPlayer]}</h2>
-              {pCards[viewPlayer]&&<div style={{color:SUIT_COLORS[pCards[viewPlayer].suit],fontSize:14,fontWeight:700,marginTop:2}}>{pCards[viewPlayer].val}{pCards[viewPlayer].suit}</div>}
-            </div>
-            <div style={{textAlign:"left"}}>
-              <div style={{color:C.muted,fontSize:11}}>יתרה אישית</div>
-              <Money v={total} size={26}/>
-            </div>
-          </div>
-
-          {/* Category summary */}
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:16,padding:"12px 16px",marginBottom:16}}>
-            <div style={{color:C.muted,fontSize:12,marginBottom:8}}>סיכום לפי קטגוריה</div>
-            {[
-              {label:"ג'וקר",val:p.joker},
-              {label:"קלף",val:p.card},
-              {label:"רצף ניצחונות",val:p.consec},
-              {label:"ניצחון ראשון",val:p.firstWin},
-              {label:"עיגולים",val:p.circles},
-              {label:"עלות / קופה",val:p.gameBet},
-            ].map((x,xi)=>(
-              <div key={xi} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:`1px solid ${C.card}`}}>
-                <span style={{color:C.muted,fontSize:14}}>{x.label}</span>
-                <Money v={x.val} size={14}/>
-              </div>
-            ))}
-            <div style={{display:"flex",justifyContent:"space-between",marginTop:8,paddingTop:6,borderTop:`1px solid ${C.borderLight}`}}>
-              <span style={{color:C.text,fontWeight:800,fontSize:15}}>סה"כ</span>
-              <Money v={total} size={18}/>
-            </div>
-          </div>
-
-          {/* Per-round events */}
-          <div style={{color:C.muted,fontSize:12,marginBottom:8}}>פירוט סיבוב סיבוב</div>
-          <div style={{display:"flex",flexDirection:"column",gap:10}}>
-            {Object.keys(byRound).length===0&&<div style={{color:C.muted,textAlign:"center",padding:24}}>אין פעילות</div>}
-            {Object.entries(byRound).map(([rnd,events])=>{
-              const rndTotal=events.reduce((s,e)=>s+e.val,0);
-              return (
-                <div key={rnd} style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:14,overflow:"hidden"}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 14px",background:C.card,borderBottom:`1px solid ${C.border}`}}>
-                    <span style={{color:C.text,fontWeight:700,fontSize:14}}>{rnd==="סוף"?"סיום משחק":`סיבוב ${rnd}`}</span>
-                    <Money v={rndTotal} size={15}/>
-                  </div>
-                  <div style={{padding:"8px 14px 10px"}}>
-                    {events.map((e,ei)=>(
-                      <div key={ei} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:`1px solid ${C.card}`}}>
-                        <span style={{color:C.muted,fontSize:13}}>{e.label}</span>
-                        <Money v={e.val} size={13}/>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // SUMMARY SCREEN
-  // ══════════════════════════════════════════════════════════════════════════
-  if(phase==="summary") {
-    // חישוב מספר עיגולים לכל שחקן מהיסטוריה
-    const totalCircles = Array(n).fill(0);
-    roundHistory.forEach(row=>{
-      if(row.parish) return;
-      row.cols?.forEach((col,i)=>{ totalCircles[i]+=(col.circles||0); });
-    });
-
-    return (
-    <div style={{minHeight:"100vh",background:C.bg,direction:"rtl",fontFamily:"'Segoe UI',sans-serif",padding:16,paddingBottom:40}}>
-      <div style={{maxWidth:520,margin:"0 auto"}}>
-        <div style={{textAlign:"center",padding:"20px 0 14px"}}>
-          <div style={{fontSize:48}}>🏆</div>
-          <h1 style={{color:"#fbbf24",fontSize:24,fontWeight:900,margin:"6px 0 2px"}}>{pNames[egWinner]} ניצח!</h1>
-          <div style={{color:C.muted,fontSize:13}}>סיכום סופי</div>
-        </div>
-
-        {/* Main summary table */}
-        <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:18,overflow:"hidden",marginBottom:16}}>
-          <div style={{display:"grid",gridTemplateColumns:"1fr 44px 48px 48px 48px 48px 48px 60px",background:C.card,padding:"10px 10px",borderBottom:`1px solid ${C.border}`,gap:2}}>
-            {["שחקן","ניקוד","עיגולים","ג׳וקר","קלף","בונוס","קופה/כניסה","סה״כ"].map((h,hi)=>(
-              <div key={hi} style={{color:C.muted,fontSize:11,fontWeight:600,textAlign:"center"}}>{h}</div>
-            ))}
-          </div>
-
-          {Array.from({length:n},(_,i)=>i).map(i=>{
-            const p = personal[i];
-            const total = personalTotal(p);
-            const isWinner = i===egWinner;
-            const bonuses = p.consec+p.firstWin;
-            return (
-              <button key={i} onClick={()=>setViewPlayer(i)} style={{
-                display:"grid",gridTemplateColumns:"1fr 44px 48px 48px 48px 48px 48px 60px",
-                padding:"12px 10px",gap:2,
-                borderBottom:`1px solid ${C.border}`,
-                background:isWinner?"rgba(251,191,36,0.06)":"transparent",
-                cursor:"pointer",width:"100%",border:"none",
-                borderBottom:`1px solid ${C.border}`,
-              }}>
-                <div style={{textAlign:"right"}}>
-                  <div style={{display:"flex",alignItems:"center",gap:4}}>
-                    {isWinner&&<span style={{fontSize:14}}>🏆</span>}
-                    <span style={{color:isWinner?"#fbbf24":C.text,fontWeight:800,fontSize:14}}>{pNames[i]}</span>
-                  </div>
-                  {pCards[i]&&<div style={{color:SUIT_COLORS[pCards[i].suit],fontSize:11}}>{pCards[i].val}{pCards[i].suit}</div>}
-                </div>
-                <div style={{textAlign:"center",color:C.muted,fontSize:13,fontWeight:600,paddingTop:2}}>{scores[i]}</div>
-                <div style={{textAlign:"center",paddingTop:2}}>
-                  {totalCircles[i]>0 && p.circles<0
-                    ? <div style={{lineHeight:1.3}}>
-                        <div style={{color:C.red,fontSize:12,fontWeight:700}}>🔴×{totalCircles[i]}</div>
-                        <div style={{color:C.red,fontSize:11,fontWeight:600}}>{p.circles}₪</div>
-                      </div>
-                    : totalCircles[i]>0 && i===egWinner
-                    ? <span style={{color:C.muted,fontSize:11}}>🔴×{totalCircles[i]}<br/>בוטל</span>
-                    : <span style={{color:C.muted,fontSize:12}}>—</span>}
-                </div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={p.joker} size={12}/></div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={p.card} size={12}/></div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={bonuses} size={12}/></div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={p.gameBet} size={12}/></div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={total} size={15}/></div>
-              </button>
-            );
-          })}
-
-          <div style={{display:"grid",gridTemplateColumns:"1fr 44px 48px 48px 48px 48px 48px 60px",padding:"10px 10px",gap:2,background:C.card,borderTop:`2px solid ${C.borderLight}`}}>
-            <div style={{color:C.text,fontWeight:700,fontSize:13}}>סה״כ</div>
-            <div/>
-            <div style={{textAlign:"center",color:C.red,fontWeight:700,fontSize:12}}>🔴{totalCircles.reduce((a,b)=>a+b,0)}</div>
-            <div style={{textAlign:"center"}}><Money v={Array.from({length:n},(_,i)=>i).reduce((s,i)=>s+personal[i].joker,0)} size={12}/></div>
-            <div style={{textAlign:"center"}}><Money v={Array.from({length:n},(_,i)=>i).reduce((s,i)=>s+personal[i].card,0)} size={12}/></div>
-            <div style={{textAlign:"center"}}><Money v={Array.from({length:n},(_,i)=>i).reduce((s,i)=>s+personal[i].consec+personal[i].firstWin,0)} size={12}/></div>
-            <div style={{textAlign:"center"}}><Money v={Array.from({length:n},(_,i)=>i).reduce((s,i)=>s+personal[i].gameBet,0)} size={12}/></div>
-            <div style={{textAlign:"center"}}><Money v={Array.from({length:n},(_,i)=>i).reduce((s,i)=>s+personalTotal(personal[i]),0)} size={14}/></div>
-          </div>
-        </div>
-
-        {/* Per player detail cards */}
-        <div style={{color:C.muted,fontSize:12,marginBottom:10,textAlign:"center"}}>לחץ על שחקן לפירוט מלא</div>
-
-        <button onClick={()=>{
-          setNames([...DEFAULT_NAMES]);
-          setCards([null,null,null,null,null]);
-          setViewPlayer(null);
-          setPhase("setup");
-        }} style={{
-          width:"100%",background:`linear-gradient(135deg,${C.accent},#0369a1)`,
-          border:"none",borderRadius:14,padding:15,color:"#fff",fontSize:17,fontWeight:800,cursor:"pointer",
-        }}>🔄 משחק חדש</button>
-      </div>
-    </div>
-    );
-  }
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // GAME SCREEN
-  // ══════════════════════════════════════════════════════════════════════════
   return (
-    <div style={{minHeight:"100vh",background:C.bg,direction:"rtl",fontFamily:"'Segoe UI',sans-serif",paddingBottom:36}}>
-      <div style={{maxWidth:580,margin:"0 auto",padding:"0 10px"}}>
-
-        {/* Header */}
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"14px 0 10px"}}>
-          <div>
-            <div style={{display:"flex",alignItems:"center",gap:8}}>
-              <h1 style={{color:C.text,fontSize:19,fontWeight:900,margin:0}}>🃏 רמי {isDouble&&<span style={{color:C.amber,fontSize:14}}>×2</span>}</h1>
-              <button onClick={()=>isManager?leaveManager():setShowPwdModal(true)} style={{
-                background:isManager?"rgba(34,197,94,0.15)":C.card,
-                border:`1px solid ${isManager?C.green:C.border}`,
-                borderRadius:8,padding:"3px 10px",
-                color:isManager?C.green:C.muted,fontSize:11,fontWeight:700,cursor:"pointer",
-              }}>{isManager?"✓ מנהל":"👁 צופה"}</button>
-            </div>
-            <div style={{color:C.muted,fontSize:12}}>סיבוב {roundNum} · מחלק: <span style={{color:C.accent}}>{pNames[dealer]}</span> · קופה: <span style={{color:C.amber}}>{pot}₪</span></div>
-          </div>
-          <div style={{display:"flex",gap:8}}>
-            <button onClick={()=>setHistoryView(true)} style={{
-              background:C.card,border:`1px solid ${C.border}`,
-              borderRadius:13,padding:"10px 12px",
-              color:C.muted,fontSize:13,cursor:"pointer",
-            }}>📊</button>
-            {isManager&&roundHistory.filter(r=>!r.parish).length>0&&(
-              <button onClick={()=>{
-                if(!window.confirm("לערוך את הסיבוב האחרון?")) return;
-                const lastReal = [...roundHistory].reverse().find(r=>!r.parish);
-                if(!lastReal) return;
-                // שחזור ניקוד מדויק
-                const prevScores = lastReal.scoresBefore || lastReal.cols.map(col=>{
-                  if(col.won) return 0;
-                  if(col.added==null) return col.score;
-                  return col.score - (col.added||0) + (col.circles||0)*50;
-                });
-                // שחזור personal — מחיקת כל הרשומות של הסיבוב האחרון
-                const lastRound = lastReal.round;
-                const newPersonal = personal.map(p=>({
-                  ...p,
-                  joker: p.joker - (p.roundLog.filter(e=>e.round===lastRound).reduce((s,e)=>e.label.includes("ג'וקר")?s+e.val:s,0)),
-                  card: p.card - (p.roundLog.filter(e=>e.round===lastRound).reduce((s,e)=>e.label.includes("בינגו")||e.label.includes("צבע")?s+e.val:s,0)),
-                  circles: p.circles - (p.roundLog.filter(e=>e.round===lastRound).reduce((s,e)=>e.label.includes("עיגול")?s+e.val:s,0)),
-                  consec: p.consec - (p.roundLog.filter(e=>e.round===lastRound).reduce((s,e)=>e.label.includes("רצופ")?s+e.val:s,0)),
-                  firstWin: p.firstWin - (p.roundLog.filter(e=>e.round===lastRound).reduce((s,e)=>e.label.includes("ניצחון ראשון")?s+e.val:s,0)),
-                  roundLog: p.roundLog.filter(e=>e.round!==lastRound),
-                }));
-                // שחזור קופה
-                const circlesInRound = lastReal.cols.reduce((s,c)=>(c.circles||0)*50+s,0);
-                setScores(prevScores);
-                setPersonal(newPersonal);
-                setPot(prev=>prev-circlesInRound);
-                setRoundHistory(prev=>{
-                  const idx = prev.map(r=>r.round).lastIndexOf(lastReal.round);
-                  return prev.slice(0,idx);
-                });
-                setRoundNum(r=>r-1);
-                setModal(null);
-              }} style={{
-                background:C.card,border:`1px solid ${C.border}`,
-                borderRadius:13,padding:"10px 12px",
-                color:C.amber,fontSize:13,cursor:"pointer",fontWeight:700,
-              }}>✏️</button>
-            )}
-            {isManager&&<button onClick={()=>{
-              if(!window.confirm("להתחיל משחק חדש? כל הנתונים יימחקו.")) return;
-              setPhase("setup");
-              setScores(Array(5).fill(0));
-              setEliminated(Array(5).fill(false));
-              setPot(0);
-              setPersonal(Array(5).fill(null).map(blankPersonal));
-              setRoundHistory([]);
-              setRoundNum(1);
-              setIsDouble(false);
-              setConsec(Array(5).fill(0));
-              setFirstWon(false);
-              setDealerOrder([]);
-              setModal(null);
-              sharedSet(GAME_KEY, {phase:"setup",ts:Date.now()});
-            }} style={{
-              background:C.card,border:`1px solid ${C.border}`,
-              borderRadius:13,padding:"10px 12px",
-              color:C.red,fontSize:13,cursor:"pointer",fontWeight:700,
-            }}>🔄</button>}
-            {isManager&&<button onClick={doParish} style={{
-              background:C.card,border:`1px solid ${C.border}`,
-              borderRadius:13,padding:"10px 14px",
-              color:C.amber,fontSize:13,fontWeight:700,cursor:"pointer",
-            }}>פריש</button>}
-            {isManager&&<button onClick={openRound} style={{
-              background:`linear-gradient(135deg,${C.green},#16a34a)`,
-              border:"none",borderRadius:13,padding:"10px 16px",
-              color:"#fff",fontSize:14,fontWeight:800,cursor:"pointer",
-            }}>+ סיבוב</button>}
-          </div>
-        </div>
-
-        {/* מודל סיסמת מנהל */}
-        {showPwdModal&&(
-          <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.7)",zIndex:999,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={()=>{setShowPwdModal(false);setPwdInput("");setPwdError(false);}}>
-            <div style={{background:C.surface,borderRadius:20,padding:28,width:280,direction:"rtl"}} onClick={e=>e.stopPropagation()}>
-              <h3 style={{color:C.text,margin:"0 0 16px",fontSize:18}}>🔐 כניסת מנהל</h3>
-              <input
-                type="password"
-                placeholder="סיסמה..."
-                value={pwdInput}
-                onChange={e=>setPwdInput(e.target.value)}
-                onKeyDown={e=>{
-                  if(e.key==="Enter"){
-                    if(pwdInput===MANAGER_PASSWORD){setIsManager(true);setShowPwdModal(false);setPwdInput("");setPwdError(false);}
-                    else setPwdError(true);
-                  }
-                }}
-                style={{width:"100%",padding:"10px 14px",borderRadius:10,border:`1px solid ${pwdError?C.red:C.border}`,background:C.card,color:C.text,fontSize:16,marginBottom:8,boxSizing:"border-box"}}
-                autoFocus
-              />
-              {pwdError&&<div style={{color:C.red,fontSize:13,marginBottom:8}}>סיסמה שגויה</div>}
-              <button onClick={()=>{
-                if(pwdInput===MANAGER_PASSWORD){setIsManager(true);setShowPwdModal(false);setPwdInput("");setPwdError(false);}
-                else setPwdError(true);
-              }} style={{width:"100%",background:C.green,border:"none",borderRadius:10,padding:12,color:"#fff",fontWeight:700,fontSize:16,cursor:"pointer"}}>כניסה</button>
-            </div>
-          </div>
-        )}
-
-        {/* Current scores — tap for detail */}
-        <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:18,overflow:"hidden",marginBottom:14,boxShadow:"0 6px 24px rgba(0,0,0,0.4)"}}>
-          <div style={{display:"grid",gridTemplateColumns:"1fr 48px 60px 68px",background:C.card,padding:"8px 12px",borderBottom:`1px solid ${C.border}`}}>
-            {["שחקן","קלף","נקודות","אישי"].map(h=>(
-              <div key={h} style={{color:C.muted,fontSize:11,fontWeight:600,textAlign:"center"}}>{h}</div>
-            ))}
-          </div>
-          {(dealerOrder.length>0 ? dealerOrder.slice(0,n) : Array.from({length:n},(_,i)=>i)).map(i=>{
-            const elim=eliminated[i],sc=scores[i];
-            const tot=personalTotal(personal[i]||blankPersonal());
-            const bar=Math.min((sc/151)*100,100);
-            const bc=sc>=151?C.red:sc>=100?"#f97316":sc>=51?C.amber:C.green;
-            const isD=dealer===i&&!elim;
-            return (
-              <button key={i} onClick={()=>!elim&&setViewPlayer(i)} style={{
-                display:"grid",gridTemplateColumns:"1fr 48px 60px 68px",
-                padding:"10px 12px",borderBottom:`1px solid ${C.border}`,
-                opacity:elim?0.3:1,background:isD?"rgba(14,165,233,0.06)":"transparent",
-                cursor:elim?"default":"pointer",width:"100%",border:"none",
-                borderBottom:`1px solid ${C.border}`,
-              }}>
-                <div style={{display:"flex",alignItems:"center",gap:4}}>
-                  {isD&&<span style={{fontSize:11}}>🃏</span>}
-                  <span style={{fontWeight:700,color:elim?C.muted:C.text,fontSize:13}}>{elim&&"❌"}{pNames[i]}</span>
-                  {consec.player===i&&consec.count>=2&&!elim&&<span style={{fontSize:10,color:C.amber}}>🔥{consec.count}</span>}
-                </div>
-                <div style={{textAlign:"center",color:pCards[i]?SUIT_COLORS[pCards[i].suit]:C.muted,fontWeight:700,fontSize:12,paddingTop:2}}>
-                  {pCards[i]?`${pCards[i].val}${pCards[i].suit}`:"—"}
-                </div>
-                <div style={{textAlign:"center"}}>
-                  <div style={{fontWeight:800,color:bc,fontSize:16}}>{sc}</div>
-                  <div style={{height:3,background:C.card,borderRadius:2,marginTop:2}}>
-                    <div style={{width:`${bar}%`,height:"100%",background:bc,borderRadius:2,transition:"width 0.4s"}}/>
-                  </div>
-                </div>
-                <div style={{textAlign:"center",paddingTop:2}}><Money v={tot} size={13}/></div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Round history table */}
-        {roundHistory.length>0&&(
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:18,overflow:"hidden",marginBottom:14}}>
-            <div style={{padding:"10px 14px",background:C.card,borderBottom:`1px solid ${C.border}`,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <span style={{color:C.text,fontSize:13,fontWeight:700}}>היסטוריית סיבובים</span>
-              <span style={{color:C.muted,fontSize:11}}>🔴=עיגול · ✓=ניצח · 🚫=לא הוריד</span>
-            </div>
-            <div style={{overflowX:"auto"}}>
-              <table style={{borderCollapse:"collapse",width:"100%",minWidth:n*70+80}}>
-                <thead>
-                  <tr style={{background:C.card}}>
-                    <th style={{padding:"8px 10px",color:C.muted,fontSize:12,textAlign:"right",fontWeight:600,borderBottom:`1px solid ${C.border}`,whiteSpace:"nowrap"}}>סיבוב</th>
-                    {Array.from({length:n},(_,i)=>i).map(i=>{
-                      const totalCircles=roundHistory.reduce((s,r)=>s+(r.cols[i]?.circles||0),0);
-                      return (
-                        <th key={i} style={{padding:"8px 6px",borderBottom:`1px solid ${C.border}`,textAlign:"center",minWidth:70}}>
-                          <div style={{color:C.text,fontSize:13,fontWeight:800}}>{pNames[i].slice(0,5)}</div>
-                          {pCards[i]&&<div style={{color:SUIT_COLORS[pCards[i].suit],fontSize:11}}>{pCards[i].val}{pCards[i].suit}</div>}
-                          {totalCircles>0&&<div style={{color:C.red,fontSize:11,fontWeight:700}}>🔴×{totalCircles}</div>}
-                        </th>
-                      );
-                    })}
-                  </tr>
-                </thead>
-                <tbody>
-                  {roundHistory.map((row,ri)=>(
-                    <tr key={ri} style={{borderTop:`1px solid ${C.border}`,background:row.parish?"rgba(245,158,11,0.06)":ri%2===0?"transparent":"rgba(255,255,255,0.02)"}}>
-                      <td style={{padding:"9px 10px",whiteSpace:"nowrap"}}>
-                        <div style={{color:row.parish?C.amber:C.text,fontWeight:700,fontSize:13}}>
-                          #{row.round}{row.isDouble&&<span style={{color:C.amber,fontSize:11}}> ×2</span>}
-                        </div>
-                        <div style={{color:row.parish?C.amber:C.green,fontSize:11}}>
-                          {row.parish?"פריש 🔃":pNames[row.winner]?.slice(0,5)}
-                        </div>
-                      </td>
-                      {row.cols.map((col,ci)=>(
-                        <td key={ci} style={{padding:"8px 4px",textAlign:"center",verticalAlign:"middle"}}>
-                          {row.parish?(
-                            <div style={{color:C.amber,fontSize:12}}>—</div>
-                          ):col.added===null?(
-                            <span style={{color:C.muted,fontSize:12}}>—</span>
-                          ):col.won?(
-                            <div>
-                              <div style={{color:C.green,fontSize:18,fontWeight:900,lineHeight:1}}>✓</div>
-                              <div style={{color:C.green,fontSize:12,fontWeight:700}}>{col.score}</div>
-                              {col.circles>0&&<div style={{color:C.red,fontSize:12,fontWeight:800}}>🔴{col.circles>1?`×${col.circles}`:""}</div>}
-                            </div>
-                          ):(
-                            <div>
-                              <div style={{color:col.added>0?C.red:C.muted,fontSize:13,fontWeight:700}}>
-                                {col.didntDrop?"🚫":(col.added>0?"+":"")+col.added}
-                              </div>
-                              {col.circles>0&&(
-                                <div style={{color:C.red,fontSize:13,fontWeight:900}}>
-                                  🔴{col.circles>1?`×${col.circles}`:""}
-                                </div>
-                              )}
-                              <div style={{
-                                color:col.score>=151?C.red:col.score>=100?"#f97316":col.score>=51?C.amber:C.green,
-                                fontSize:13,fontWeight:800,
-                              }}>{col.score}</div>
-                            </div>
-                          )}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                  {/* Balance row */}
-                  <tr style={{borderTop:`2px solid ${C.borderLight}`,background:C.card}}>
-                    <td style={{padding:"9px 10px",color:C.muted,fontSize:12,fontWeight:700}}>מאזן</td>
-                    {Array.from({length:n},(_,i)=>i).map(i=>{
-                      const tot=personalTotal(personal[i]||blankPersonal());
-                      return (
-                        <td key={i} style={{padding:"9px 4px",textAlign:"center"}}>
-                          <div style={{color:tot>=0?C.green:C.red,fontWeight:900,fontSize:14}}>
-                            {tot>=0?"+":""}{tot}₪
-                          </div>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* ══ ROUND MODAL ══ */}
-      {modal==="round"&&(
-        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",display:"flex",alignItems:"flex-end",justifyContent:"center",zIndex:300}}>
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:"22px 22px 0 0",width:"100%",maxWidth:480,padding:"20px 18px 44px",maxHeight:"92vh",overflowY:"auto",direction:"rtl"}}>
-
-            {/* WINNER */}
-            {step==="winner"&&(
-              <>
-                <h2 style={{color:C.text,margin:"0 0 14px",fontSize:18}}>מי ניצח?</h2>
-                <div style={{display:"flex",flexDirection:"column",gap:9}}>
-                  {activeIdxs.map(i=>(
-                    <button key={i} onClick={()=>{setRoundWinner(i);setStep("scores");}} style={{
-                      background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:"14px 18px",
-                      color:C.text,fontSize:17,fontWeight:700,cursor:"pointer",textAlign:"right",
-                      display:"flex",alignItems:"center",gap:10,
-                    }}>{dealer===i&&<span>🃏</span>}{pNames[i]}</button>
-                  ))}
-                </div>
-                <button onClick={()=>setModal(null)} style={{marginTop:12,background:"transparent",border:"none",color:C.muted,cursor:"pointer",width:"100%",padding:10,fontSize:13}}>ביטול</button>
-              </>
-            )}
-
-            {/* SCORES */}
-            {step==="scores"&&(()=>{
-              const losers=scoreInputs.filter(x=>x.idx!==roundWinner);
-              if(scoreIdx>=losers.length){setStep("extras");return null;}
-              const cur=losers[scoreIdx];
-              const ci=scoreInputs.find(x=>x.idx===cur.idx);
-              return (
-                <>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
-                    <h2 style={{color:C.text,margin:0,fontSize:17}}>ניקוד</h2>
-                    <span style={{color:C.muted,fontSize:13}}>{scoreIdx+1}/{losers.length}</span>
-                  </div>
-                  <div style={{textAlign:"center",marginBottom:12}}>
-                    <div style={{color:C.accent,fontSize:22,fontWeight:900}}>{pNames[cur.idx]}</div>
-                    <div style={{color:C.muted,fontSize:12}}>כרגע: {scores[cur.idx]}</div>
-                  </div>
-                  <button onClick={()=>setScoreInputs(scoreInputs.map(x=>x.idx===cur.idx?{...x,didntDrop:!x.didntDrop,pts:!x.didntDrop?"100":""}:x))} style={{
-                    width:"100%",marginBottom:14,
-                    background:ci?.didntDrop?"#5b21b6":C.card,
-                    border:`1px solid ${ci?.didntDrop?"#7c3aed":C.border}`,
-                    borderRadius:13,padding:"12px",color:C.text,fontSize:15,fontWeight:700,cursor:"pointer",
-                  }}>{ci?.didntDrop?"✓ לא הוריד יד — 100 נקודות":"לא הוריד יד?"}</button>
-                  {!ci?.didntDrop&&(
-                    <Numpad value={ci?.pts||""} label={`נקודות — ${pNames[cur.idx]}`}
-                      onChange={v=>setScoreInputs(scoreInputs.map(x=>x.idx===cur.idx?{...x,pts:v}:x))}
-                      onConfirm={()=>setScoreIdx(s=>s+1)}
-                    />
-                  )}
-                  <div style={{display:"flex",gap:10,marginTop:14}}>
-                    <button onClick={()=>setScoreIdx(s=>Math.max(0,s-1))} style={{flex:1,background:C.card,border:`1px solid ${C.border}`,borderRadius:12,padding:12,color:C.muted,cursor:"pointer",fontSize:13}}>← חזור</button>
-                    <button onClick={()=>setScoreIdx(s=>s+1)} style={{flex:2,background:`linear-gradient(135deg,${C.accent},#0369a1)`,border:"none",borderRadius:12,padding:12,color:"#fff",fontWeight:700,cursor:"pointer",fontSize:14}}>
-                      {scoreIdx<losers.length-1?"הבא →":"המשך →"}
-                    </button>
-                  </div>
-                </>
-              );
-            })()}
-
-            {/* EXTRAS */}
-            {step==="extras"&&(
-              <>
-                <h2 style={{color:C.text,margin:"0 0 14px",fontSize:17}}>✨ תוספות</h2>
-
-                {/* Joker — always awarded to round winner */}
-                <button onClick={()=>setJokerActive(j=>!j)} style={{
-                  width:"100%",marginBottom:10,
-                  background:jokerActive?"rgba(249,115,22,0.15)":C.card,
-                  border:`2px solid ${jokerActive?"#f97316":C.border}`,
-                  borderRadius:14,padding:"16px 18px",
-                  display:"flex",alignItems:"center",gap:12,cursor:"pointer",
-                }}>
-                  <span style={{fontSize:24}}>🃏</span>
-                  <div style={{flex:1,textAlign:"right"}}>
-                    <div style={{color:C.text,fontWeight:700,fontSize:16}}>ג'וקר חופשי</div>
-                    <div style={{color:C.muted,fontSize:12}}>
-                      {jokerActive
-                        ? `✓ ${pNames[roundWinner]} מקבל 100₪ מכל שחקן`
-                        : `100₪ לכל שחקן → ${pNames[roundWinner]}`}
-                    </div>
-                  </div>
-                  <div style={{
-                    width:28,height:28,borderRadius:8,
-                    background:jokerActive?C.green:"transparent",
-                    border:`2px solid ${jokerActive?C.green:C.muted}`,
-                    display:"flex",alignItems:"center",justifyContent:"center",
-                    flexShrink:0,
-                  }}>
-                    {jokerActive&&<span style={{color:"#fff",fontSize:16,fontWeight:900}}>✓</span>}
-                  </div>
-                </button>
-
-                {/* Card fell — only suit picker */}
-                <div style={{background:C.card,border:`1px solid ${cardFell?C.accent:C.border}`,borderRadius:14,padding:"12px 14px",marginBottom:14}}>
-                  <button onClick={()=>setCardFell(c=>c?null:{receiver:activeIdxs[0],suit:null})} style={{width:"100%",background:"transparent",border:"none",display:"flex",alignItems:"center",gap:12,cursor:"pointer",padding:0}}>
-                    <span style={{fontSize:22}}>🎴</span>
-                    <div style={{flex:1,textAlign:"right"}}>
-                      <div style={{color:C.text,fontWeight:700,fontSize:15}}>נפל קלף</div>
-                      <div style={{color:C.muted,fontSize:12}}>בחר שחקן וצורה</div>
-                    </div>
-                    <div style={{width:24,height:24,borderRadius:6,background:cardFell?C.accent:"transparent",border:`2px solid ${cardFell?C.accent:C.muted}`,display:"flex",alignItems:"center",justifyContent:"center"}}>
-                      {cardFell&&<span style={{color:"#fff",fontSize:12,fontWeight:900}}>✓</span>}
-                    </div>
-                  </button>
-                  {cardFell&&(
-                    <div style={{marginTop:12}}>
-                      <div style={{color:C.muted,fontSize:12,marginBottom:8}}>לאיזה שחקן?</div>
-                      <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:14}}>
-                        {(activeIdxs.filter(i=>pCards[i]!=null).length>0
-                          ? activeIdxs.filter(i=>pCards[i]!=null)
-                          : activeIdxs
-                        ).map(i=>(
-                          <button key={i} onClick={()=>setCardFell(c=>({...c,receiver:i}))} style={{
-                            background:cardFell.receiver===i?C.accent:C.surface,
-                            border:`1px solid ${cardFell.receiver===i?C.accent:C.border}`,
-                            borderRadius:10,padding:"7px 14px",color:C.text,fontSize:14,fontWeight:600,cursor:"pointer",
-                          }}>
-                            {pNames[i]}
-                            {pCards[i]&&<span style={{color:SUIT_COLORS[pCards[i].suit],marginRight:4,fontSize:13}}>{pCards[i].val}{pCards[i].suit}</span>}
-                          </button>
-                        ))}
-                      </div>
-                      <div style={{color:C.muted,fontSize:12,marginBottom:8}}>איזה צורה נפלה?</div>
-                      <div style={{display:"flex",gap:10,justifyContent:"center"}}>
-                        {SUITS.map(s=>{
-                          const recv=cardFell.receiver;
-                          const myCard=recv!=null?pCards[recv]:null;
-                          const redSuits=["♦","♥"], blackSuits=["♠","♣"];
-                          let bonus="50₪", bonusColor=C.muted;
-                          if(myCard){
-                            if(s===myCard.suit){
-                              bonus="בינגו! 150₪"; bonusColor=C.amber;
-                            } else if(
-                              (redSuits.includes(s)&&redSuits.includes(myCard.suit))||
-                              (blackSuits.includes(s)&&blackSuits.includes(myCard.suit))
-                            ){
-                              bonus="100₪"; bonusColor=C.green;
-                            } else {
-                              bonus="50₪"; bonusColor=C.muted;
-                            }
-                          }
-                          return (
-                            <button key={s} onClick={()=>setCardFell(c=>({...c,suit:s}))} style={{
-                              background:cardFell.suit===s?C.accent:C.surface,
-                              border:`2px solid ${cardFell.suit===s?C.accent:C.border}`,
-                              borderRadius:12,padding:"10px 14px",
-                              color:SUIT_COLORS[s],fontSize:22,cursor:"pointer",fontWeight:700,textAlign:"center",
-                            }}>{s}<div style={{fontSize:11,color:cardFell.suit===s?"#fff":bonusColor,fontWeight:700,marginTop:2}}>{bonus}</div></button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <button onClick={processRound} style={{width:"100%",background:`linear-gradient(135deg,${C.green},#16a34a)`,border:"none",borderRadius:13,padding:16,color:"#fff",fontWeight:900,fontSize:17,cursor:"pointer"}}>
-                  ✓ אשר סיבוב
-                </button>
-                <button onClick={()=>setStep("scores")} style={{width:"100%",marginTop:8,background:"transparent",border:"none",color:C.muted,cursor:"pointer",padding:8,fontSize:13}}>← חזור לניקוד</button>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ══ ENDGAME MODAL ══ */}
-      {modal==="endgame"&&(()=>{
-        // Only non-winners pay — build list of payers
-        const payers = Array.from({length:n},(_,i)=>i).filter(i=>i!==egWinner);
-        const currentPayer = payers[egBetPlayer] ?? null;
-        const totalBets = payers.reduce((s,i)=>s+(parseInt(egBets[i])||0),0);
-        return (
-        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.92)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:400,padding:20}}>
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:22,padding:24,width:"100%",maxWidth:440,direction:"rtl"}}>
-            <div style={{textAlign:"center",marginBottom:16}}>
-              <div style={{fontSize:44}}>🏆</div>
-              <h2 style={{color:"#fbbf24",fontSize:20,margin:"6px 0 4px"}}>{pNames[egWinner]} ניצח!</h2>
-              <p style={{color:C.muted,fontSize:13,margin:0}}>קופת עיגולים: <span style={{color:C.amber,fontWeight:700}}>{pot}₪</span></p>
-              <p style={{color:C.muted,fontSize:12,margin:"4px 0 0"}}>הכנס עלות כניסה למפסידים</p>
-            </div>
-            {currentPayer!==null?(
-              <>
-                <div style={{textAlign:"center",marginBottom:12}}>
-                  <div style={{color:C.accent,fontSize:20,fontWeight:900}}>{pNames[currentPayer]}</div>
-                  <div style={{color:C.muted,fontSize:12}}>{egBetPlayer+1} מתוך {payers.length}</div>
-                </div>
-                <Numpad value={egBetInput} label={`עלות כניסה — ${pNames[currentPayer]}`} onChange={setEgBetInput}
-                  onConfirm={()=>{
-                    setEgBets(b=>({...b,[currentPayer]:parseInt(egBetInput)||0}));
-                    setEgBetInput("");
-                    setEgBetPlayer(p=>p+1);
-                  }}
-                />
-                <button onClick={()=>{
-                  setEgBets(b=>({...b,[currentPayer]:parseInt(egBetInput)||0}));
-                  setEgBetInput("");
-                  setEgBetPlayer(p=>p+1);
-                }} style={{width:"100%",marginTop:14,background:`linear-gradient(135deg,${C.accent},#0369a1)`,border:"none",borderRadius:13,padding:14,color:"#fff",fontWeight:800,fontSize:16,cursor:"pointer"}}>
-                  {egBetPlayer<payers.length-1?"הבא →":"לסיכום →"}
-                </button>
-              </>
-            ):(
-              <>
-                <div style={{background:"rgba(251,191,36,0.1)",border:"1px solid #fbbf24",borderRadius:12,padding:"12px",marginBottom:14,textAlign:"center"}}>
-                  <div style={{color:C.muted,fontSize:12}}>המנצח מקבל</div>
-                  <div style={{color:"#fbbf24",fontSize:24,fontWeight:900}}>{totalBets+pot}₪</div>
-                  <div style={{color:C.muted,fontSize:11}}>({pot}₪ קופה + {totalBets}₪ עלויות)</div>
-                </div>
-                <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:14}}>
-                  {payers.map(i=>(
-                    <div key={i} style={{display:"flex",justifyContent:"space-between",padding:"6px 4px",borderBottom:`1px solid ${C.border}`}}>
-                      <span style={{color:C.text,fontWeight:600}}>{pNames[i]}</span>
-                      <span style={{color:C.red}}>{egBets[i]||0}₪</span>
-                    </div>
-                  ))}
-                  <div style={{display:"flex",justifyContent:"space-between",padding:"6px 4px"}}>
-                    <span style={{color:"#fbbf24",fontWeight:700}}>{pNames[egWinner]} (מנצח)</span>
-                    <span style={{color:C.green,fontWeight:700}}>+{totalBets+pot}₪</span>
-                  </div>
-                </div>
-                <button onClick={finishGame} style={{width:"100%",background:"linear-gradient(135deg,#fbbf24,#d97706)",border:"none",borderRadius:13,padding:15,color:"#000",fontWeight:900,fontSize:17,cursor:"pointer"}}>
-                  🏆 לעמוד סיכום
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-        );
-      })()}
+    <div className="app"><style>{CSS}</style>{body}
+      {player !== null && game && <PlayerSheet game={game} st={st} i={player} onClose={close} />}
+      {sheet === "menu" && <Sheet title="אפשרויות" onClose={close}><div className="menu">
+        {game?.rounds.length > 0 && <button onClick={() => setSheet("undo")}><Icon d={I.undo} />{lastParish ? "ביטול הפריש האחרון" : "תיקון הסיבוב האחרון"}</button>}
+        <button onClick={() => setSheet("terms")}><Icon d={I.coins} />סכומים בין השחקנים</button>
+        <button onClick={shareView}><Icon d={I.share} />שיתוף קישור לצפייה בלבד</button>
+        <button className="red" onClick={() => setSheet("new")}><Icon d={I.trash} />ביטול המשחק והתחלת חדש</button></div></Sheet>}
+      {sheet === "terms" && game && <TermsSheet game={game} terms={terms} onClose={close} onSave={(t) => { const names = game.players.map((p) => p.name); saveTerms({ ...t, names }); save({ ...game, ...resolveTerms(t, names) }); close(); }} />}
+      {sheet === "undo" && <Confirm title={lastParish ? "לבטל את הפריש?" : "לתקן את הסיבוב האחרון?"} text={lastParish ? "החלוקה חוזרת למחלק הקודם וההכפלה מתבטלת." : "הסיבוב יימחק עם כל התוספות שלו: ניקוד, עיגולים, ג׳וקר, קלף ובונוסים. מיד אחר כך מזינים אותו מחדש."} yes={lastParish ? "בטל פריש" : "מחק והזן מחדש"} onClose={close} onYes={() => dropLast(!lastParish)} />}
+      {sheet === "new" && <Confirm title="לבטל את המשחק?" text="המשחק הנוכחי יימחק אצל כולם ולא יישמר בהיסטוריה." yes="בטל משחק" onClose={close} onYes={() => { save(null); go("main"); }} />}
+      {sheet === "parish" && <Confirm title="פריש?" text="החלוקה עוברת לשחקן הבא, והנקודות בסיבוב הבא כפולות." yes="אשר פריש" onClose={close} onYes={() => { save({ ...game, rounds: [...game.rounds, { parish: true }] }); go("main"); }} />}
+      {toast && <div className="toast" role="status" onClick={() => setToast("")}>{toast}</div>}
     </div>
   );
 }
