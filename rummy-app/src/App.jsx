@@ -27,11 +27,13 @@ export function applyCircles(s) {
 }
 
 export const bingoKey = (i, j) => Math.min(i, j) + "-" + Math.max(i, j);
+// נפל קלף: בינגו = אותה צורה, same = צבע דומה, diff = צבע הפוך. כל סכום יכול להיות שונה בין זוגות.
+export const cardKind = (mine, suit) => (mine === suit ? "bingo" : isRed(mine) === isRed(suit) ? "same" : "diff");
 export function cardAmount(game, recv, other, suit) {
   const mine = game.players[recv].card;
   if (!mine) return 0;
-  if (mine.suit === suit) return game.bingo?.[bingoKey(recv, other)] ?? PAY.bingo;
-  return isRed(mine.suit) === isRed(suit) ? PAY.color : PAY.other;
+  const k = cardKind(mine.suit, suit);
+  return game[k]?.[bingoKey(recv, other)] ?? { bingo: PAY.bingo, same: PAY.color, diff: PAY.other }[k];
 }
 
 // עיגול משולם למי שמנצח במשחק, לפי הסכום שסוכם בין שני השחקנים.
@@ -74,7 +76,7 @@ export function replay(game) {
     if (streak.c >= 3) collect(W, "streak", streak.c + " ניצחונות ברצף", () => (streak.c === 3 ? 50 : 100));
     if (r.joker) collect(W, "joker", "ג׳וקר חופשי", () => PAY.joker);
     if (r.fell && game.players[r.fell.to]?.card)
-      collect(r.fell.to, "card", "נפל קלף " + r.fell.suit, (i) => (game.players[i].card ? cardAmount(game, r.fell.to, i, r.fell.suit) : 0));
+      collect(r.fell.to, "card", { bingo: "בינגו ", same: "קלף בצבע דומה ", diff: "קלף בצבע הפוך " }[cardKind(game.players[r.fell.to].card.suit, r.fell.suit)] + r.fell.suit, (i) => (game.players[i].card ? cardAmount(game, r.fell.to, i, r.fell.suit) : 0));
     const c = applyCircles(raw);
     c.circled.forEach((i) => { circles[i]++; items.push({ i, cat: "circles", val: 0, label: "עיגול ל־" + c.target }); });
     scores = c.scores;
@@ -131,20 +133,19 @@ const histKey = (g) => String(g.gameId || g.dateTs || g.date + g.winner + g.roun
 const applyOp = (l, op) => { const k = op.add ? histKey(op.add) : op.del; const rest = l.filter((g) => histKey(g) !== k); return op.add ? [...rest, op.add] : rest; };
 
 // סכומים בין שחקנים נשמרים לפי שמות, ולכן חוזרים לבד במשחק הבא ובכל המכשירים.
-// c = עיגול, b = בינגו, s = סכום המשחק. base = הסכום הרגיל, pairs = זוגות שסיכמו אחרת.
-const NO_TERMS = { ts: 0, names: ["עומרי", "ליאל", "אלירן", "אביעד", "עידן"], base: { c: "", b: "", s: "" }, pairs: {} };
+// c = עיגול, d = צבע הפוך, m = צבע דומה, b = בינגו, s = סכום המשחק. base = הסכום הרגיל, pairs = זוגות שסיכמו אחרת.
+const NO_TERMS = { ts: 0, names: ["עומרי", "ליאל", "אלירן", "אביעד", "עידן"], base: { c: "", d: "", m: "", b: "", s: "" }, pairs: {} };
 const pairName = (a, b) => [a.trim(), b.trim()].sort().join("|");
 const num = (v) => (v === "" || v === undefined || v === null ? undefined : Number(v));
 const pairVal = (t, a, b, f) => num(t.pairs[pairName(a, b)]?.[f]) ?? num(t.base[f]);
 function resolveTerms(t, names) {
-  const stake = {}, bingo = {}, circle = {};
-  names.forEach((a, i) => names.slice(i + 1).forEach((b, k) => {
-    const key = bingoKey(i, i + 1 + k), s = pairVal(t, a, b, "s"), g = pairVal(t, a, b, "b"), c = pairVal(t, a, b, "c");
-    if (s !== undefined) stake[key] = s;
-    if (g !== undefined) bingo[key] = g;
-    if (c !== undefined) circle[key] = c;
-  }));
-  return { stake, bingo, circle };
+  const out = { stake: {}, bingo: {}, circle: {}, same: {}, diff: {} };
+  const field = { stake: "s", bingo: "b", circle: "c", same: "m", diff: "d" };
+  names.forEach((a, i) => names.slice(i + 1).forEach((b, k) => Object.keys(out).forEach((o) => {
+    const v = pairVal(t, a, b, field[o]);
+    if (v !== undefined) out[o][bingoKey(i, i + 1 + k)] = v;
+  })));
+  return out;
 }
 
 function useStore(say) {
@@ -291,22 +292,25 @@ function Pad({ value, onChange, onNext, extra, next = "הבא" }) {
 
 // ═══ סכומים ═══
 const AmountInput = ({ value, onChange, placeholder, label }) => <input inputMode="numeric" aria-label={label} placeholder={placeholder} value={value ?? ""} onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 5))} />;
-const TERMS_COLS = [{ f: "c", t: "עיגול", d: String(PAY.circle) }, { f: "b", t: "בינגו", d: String(PAY.bingo) }, { f: "s", t: "משחק", d: "–" }];
+const TERMS_COLS = [
+  { f: "c", t: "עיגול", d: String(PAY.circle) }, { f: "d", t: "צבע הפוך", d: String(PAY.other) }, { f: "m", t: "צבע דומה", d: String(PAY.color) },
+  { f: "b", t: "בינגו", d: String(PAY.bingo) }, { f: "s", t: "משחק", d: "–" }];
 function TermsEditor({ terms, names, onChange }) {
   const [who, setWho] = useState(0);
   const me = names[who] === undefined ? 0 : who;
-  const setPair = (a, b, f, v) => { const k = pairName(a, b), n = { ...terms.pairs[k], [f]: v }; const pairs = { ...terms.pairs, [k]: n }; if (!n.s && !n.b && !n.c) delete pairs[k]; onChange({ ...terms, pairs }); };
+  const setPair = (a, b, f, v) => { const k = pairName(a, b), n = { ...terms.pairs[k], [f]: v }; const pairs = { ...terms.pairs, [k]: n }; if (!TERMS_COLS.some((c) => n[c.f])) delete pairs[k]; onChange({ ...terms, pairs }); };
   const special = (i) => names.some((b, j) => j !== i && terms.pairs[pairName(names[i], b)]);
   return (
     <div className="terms">
-      <div className="trow head"><span />{TERMS_COLS.map((c) => <span key={c.f}>{c.t}</span>)}</div>
-      <div className="trow"><b>לכולם</b>{TERMS_COLS.map((c) => <AmountInput key={c.f} label={c.t + " רגיל"} placeholder={c.d} value={terms.base[c.f]} onChange={(v) => onChange({ ...terms, base: { ...terms.base, [c.f]: v } })} />)}</div>
+      <h3>הסכום הרגיל, לכולם</h3>
+      <div className="trow head">{TERMS_COLS.map((c) => <span key={c.f}>{c.t}</span>)}</div>
+      <div className="trow">{TERMS_COLS.map((c) => <AmountInput key={c.f} label={c.t + " רגיל"} placeholder={c.d} value={terms.base[c.f]} onChange={(v) => onChange({ ...terms, base: { ...terms.base, [c.f]: v } })} />)}</div>
       <p className="lbl">סכומים שונים לפי שחקן</p>
       <div className="chips">{names.map((n, i) => <button type="button" key={i} className="chip" aria-pressed={me === i} onClick={() => setWho(i)}>{n}{special(i) && <i className="dot" title="יש סכום מיוחד" />}</button>)}</div>
-      <div className="trow head"><b>{names[me]} מול</b>{TERMS_COLS.map((c) => <span key={c.f}>{c.t}</span>)}</div>
-      {names.map((n, j) => j !== me && <div className="trow" key={j}><b>{n}</b>
-        {TERMS_COLS.map((c) => <AmountInput key={c.f} label={c.t + " " + names[me] + " מול " + n} placeholder={String(num(terms.base[c.f]) ?? c.d)} value={terms.pairs[pairName(names[me], n)]?.[c.f]} onChange={(v) => setPair(names[me], n, c.f, v)} />)}</div>)}
-      <p className="note">מספר אפור = הסכום הרגיל. מה שקובעים לשחקן אחד מתעדכן גם אצל השני. עיגול וסכום המשחק משולמים למי שמנצח במשחק.</p>
+      {names.map((n, j) => j !== me && <div className="tpair" key={j}><h3>{names[me]} מול {n}</h3>
+        <div className="trow head">{TERMS_COLS.map((c) => <span key={c.f}>{c.t}</span>)}</div>
+        <div className="trow">{TERMS_COLS.map((c) => <AmountInput key={c.f} label={c.t + " " + names[me] + " מול " + n} placeholder={String(num(terms.base[c.f]) ?? c.d)} value={terms.pairs[pairName(names[me], n)]?.[c.f]} onChange={(v) => setPair(names[me], n, c.f, v)} />)}</div></div>)}
+      <p className="note">מספר אפור = הסכום הרגיל. צבע הפוך, צבע דומה ובינגו הם הסכומים כשנופל קלף. מה שקובעים לשחקן אחד מתעדכן גם אצל השני. עיגול וסכום המשחק משולמים למי שמנצח במשחק.</p>
     </div>
   );
 }
@@ -326,10 +330,10 @@ function Setup({ history, terms: saved, online, onStart, onHistory }) {
   const valid = used.every(Boolean) && new Set(used).size === used.length;
   const known = [...new Set(history.slice().reverse().flatMap((g) => g.players.map((p) => p.name)))].filter((x) => x && !used.includes(x)).slice(0, 10);
   const [step, setStep] = useState(0);
-  const next = () => {
+  const next = (now) => {
     if (used.some((x) => !x)) return setErr("חסר שם של שחקן.");
     if (!valid) return setErr("יש שני שחקנים עם אותו שם.");
-    setErr(""); setStep(1); window.scrollTo(0, 0);
+    setErr(""); if (now) return start(); setStep(1); window.scrollTo(0, 0);
   };
   const start = () => {
     onStart({ id: Date.now(), players: players.map((p) => ({ name: p.name.trim(), card: p.card })), ...resolveTerms(terms, used), rounds: [], finish: null }, { ...terms, names: used });
@@ -364,7 +368,10 @@ function Setup({ history, terms: saved, online, onStart, onHistory }) {
         </div>}
         {err && <p className="err" role="alert">{err}</p>}
       </section>
-      <div className="dock"><button className="btn gold wide" onClick={next}>המשך לסכומים</button></div>
+      {saved.ts > 0 && valid && <section className="panel"><h2>אותם סכומים כמו במשחק הקודם</h2>
+        <p className="note">{(() => { const sp = used.flatMap((a, i) => used.slice(i + 1).filter((b) => terms.pairs[pairName(a, b)])).length; return (num(terms.base.s) !== undefined ? "משחק רגיל על " + terms.base.s + "₪" : "לא נקבע סכום משחק רגיל") + (sp === 1 ? ", ועוד זוג אחד עם סכומים אחרים." : sp ? ", ועוד " + sp + " זוגות עם סכומים אחרים." : "."); })()} בחר קלפים והתחל.</p></section>}
+      <div className="dock">{saved.ts > 0 ? <><button className="btn felt" onClick={() => next(false)}>סכומים</button><button className="btn gold wide" onClick={() => next(true)}>התחל עם אותם סכומים</button></>
+        : <button className="btn gold wide" onClick={() => next(false)}>המשך לסכומים</button>}</div>
       {pick !== null && <CardPick p={players[pick]} taken={players.filter((x, j) => j !== pick && x.card).map((x) => x.card.val)} onClose={() => setPick(null)} onPick={(card) => { change(pick, { card }); setPick(null); }} />}
     </main>
   );
@@ -493,10 +500,10 @@ function RoundEntry({ game, st, onClose, onSave }) {
       {step === 2 && <>
         <section className="panel"><h2>תוספות</h2>
           <button className="tog" role="switch" aria-checked={joker} onClick={() => setJoker(!joker)}><span><b>ג׳וקר חופשי</b><small>100₪ מכל שחקן אל {nm(W)}</small></span><i /></button>
-          {withCard.length > 1 ? <button className="tog" role="switch" aria-checked={!!fell} onClick={() => setFell(fell ? null : { to: null, suit: null })}><span><b>נפל קלף</b><small>בינגו לפי הסכום שנקבע, אותו צבע 100₪, צבע שני 50₪</small></span><i /></button>
+          {withCard.length > 1 ? <button className="tog" role="switch" aria-checked={!!fell} onClick={() => setFell(fell ? null : { to: null, suit: null })}><span><b>נפל קלף</b><small>בינגו, צבע דומה או צבע הפוך, לפי הסכומים שנקבעו</small></span><i /></button>
             : <p className="note">אפשר לסמן ״נפל קלף״ רק כשהוגדרו קלפים בתחילת המשחק.</p>}
           {fell && <><p className="lbl">של מי הקלף?</p><div className="chips">{withCard.map((i) => <button key={i} className="chip" aria-pressed={fell.to === i} onClick={() => setFell({ to: i, suit: null })}>{nm(i)} <Card c={game.players[i].card} /></button>)}</div>
-            {fell.to !== null && <><p className="lbl">איזו צורה נפלה?</p><div className="suits">{SUITS.map((s) => { const mine = game.players[fell.to].card.suit; return <button key={s} aria-pressed={fell.suit === s} className={isRed(s) ? "red" : ""} onClick={() => setFell({ ...fell, suit: s })}>{s}<small>{mine === s ? "בינגו" : isRed(mine) === isRed(s) ? "100₪" : "50₪"}</small></button>; })}</div></>}</>}
+            {fell.to !== null && <><p className="lbl">איזו צורה נפלה?</p><div className="suits">{SUITS.map((s) => { const k = cardKind(game.players[fell.to].card.suit, s), v = [...new Set(withCard.filter((i) => i !== fell.to).map((i) => cardAmount(game, fell.to, i, s)))]; return <button key={s} aria-pressed={fell.suit === s} className={isRed(s) ? "red" : ""} onClick={() => setFell({ ...fell, suit: s })}>{s}<small>{{ bingo: "בינגו", same: "צבע דומה", diff: "צבע הפוך" }[k]}<br /><span dir="ltr">{v.length === 1 ? v[0] + "₪" : Math.min(...v) + "–" + Math.max(...v) + "₪"}</span></small></button>; })}</div></>}</>}
         </section>
         <section className="panel"><h2>ככה זה ייצא</h2>
           <table className="pre"><tbody>{st.order.map((i) => { const d = pre.totals[i] - st.totals[i]; return <tr key={i}><th scope="row">{nm(i)}</th><td dir="ltr" className="eq">{i === W ? "ניצח" : pl.before[i] + " + " + pl.added[i]}</td>
@@ -537,6 +544,9 @@ function Summary({ game, st, readOnly, onNew, onReopen, onPlayer, onHistory, say
   const nm = (i) => game.players[i].name;
   const rank = st.order.slice().sort((a, b) => st.totals[b] - st.totals[a]);
   const pay = settle(st.totals);
+  // מונע לחיצה כפולה על "לסיכום" שנופלת על הכפתור הזה
+  const [armed, setArmed] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setArmed(true), 1500); return () => clearTimeout(t); }, []);
   const share = async () => {
     const sg = (v) => (v > 0 ? "+" : "") + v + "₪";
     const text = ["רמי: " + nm(st.over) + " ניצח!", "", ...rank.map((i) => nm(i) + ": \u200e" + sg(st.totals[i])), "", "מי מעביר למי:", ...pay.map((p) => nm(p.from) + " מעביר ל" + nm(p.to) + " " + p.v + "₪")].join("\n");
@@ -552,7 +562,7 @@ function Summary({ game, st, readOnly, onNew, onReopen, onPlayer, onHistory, say
         <button className="btn wide" onClick={share}>שתף סיכום</button>
         {!readOnly && <button className="link" onClick={onReopen}>תיקון עלויות המשחק</button>}</section>
       <Rounds game={game} st={st} />
-      {!readOnly && <div className="dock"><button className="btn gold wide" onClick={onNew}>משחק חדש</button></div>}
+      {!readOnly && <div className="dock"><button className="btn gold wide" disabled={!armed} onClick={onNew}>משחק חוזר, אותם סכומים</button></div>}
     </main>
   );
 }
@@ -614,7 +624,7 @@ h1{font:400 30px/1.15 "Suez One",Rubik,serif}h2{font-size:18px;font-weight:700}h
 .pl{display:flex;gap:8px;align-items:center}.app input{min-width:0;border:1px solid #b9c3ba;border-radius:10px;background:#fff;height:48px;padding:0 12px;color:var(--ink);font-size:17px}.pl input{flex:1}.pl .icon{margin-inline-start:-6px;width:40px;color:var(--ink2)}
 .cardbtn{height:48px;min-width:64px;border-radius:10px;border:1px dashed #8d9b91!important;color:var(--ink2)!important}.cardbtn.has{border:0!important}.cardbtn .pc{font-size:19px;padding:9px 9px}
 .chips{display:flex;flex-wrap:wrap;gap:8px}.app .chip{min-height:44px;border-radius:10px;padding:0 14px;background:#e9ede5}.app [aria-pressed=true]{background:var(--felt)!important;color:var(--on)!important}
-.terms{display:flex;flex-direction:column;gap:10px}.trow{display:grid;grid-template-columns:minmax(0,1fr) repeat(3,66px);gap:8px;align-items:center}.trow input{width:100%;text-align:center;padding:0 4px;font-weight:700}.trow input::placeholder{color:#6f7d75;font-weight:400}.trow b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.trow.head b{color:var(--ink);text-align:start;font-size:16px}.trow.head{font-size:14px;color:var(--ink2);text-align:center;margin-bottom:-6px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c4622a;margin-inline-start:7px;vertical-align:middle}
+.terms{display:flex;flex-direction:column;gap:10px}.trow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;align-items:center}.trow input{width:100%;text-align:center;padding:0 4px;font-weight:700}.trow input::placeholder{color:#6f7d75;font-weight:400}.tpair{border-top:1px solid var(--rule);padding-top:12px;display:flex;flex-direction:column;gap:8px}.terms h3{font-size:16px}.trow.head{font-size:13px;line-height:1.15;align-items:end;color:var(--ink2);text-align:center;margin-bottom:-6px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c4622a;margin-inline-start:7px;vertical-align:middle}
 .vals{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.vals button,.suits button{min-height:52px;border-radius:10px;background:#e9ede5!important;font-weight:700;font-size:19px}.vals button:disabled,.suits button:disabled{opacity:.3;cursor:default}
 .suits{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.suits button{font-size:28px;line-height:1.1;padding:8px 0}.suits small{display:block;font-size:13px;font-weight:700}
 .winners{display:flex;flex-direction:column;gap:8px}.winners button{min-height:60px;border-radius:12px;background:#e9ede5;padding:0 18px;font-size:20px;font-weight:700;display:flex;justify-content:space-between;align-items:center}.winners small{font-weight:500;color:var(--ink2)}.winners [aria-pressed=true] small{color:var(--on2)}
