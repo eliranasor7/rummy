@@ -363,7 +363,7 @@ function Setup({ history, terms: saved, online, onStart, onHistory }) {
       <section className="panel">
         {!online && <p className="err">אין חיבור. ייתכן שכבר יש משחק פעיל במכשיר אחר.</p>}
         <h2>מי משחק הערב?</h2>
-        <p className="note">בחר לכל שחקן את הקלף שהרים. הנמוך מחלק ראשון, ואס הוא הנמוך ביותר.</p>
+        <p className="note">בחר את הקלף שכל שחקן הרים. המקום בשולחן והחלוקה הם לפי הקלף, מהנמוך לגבוה, ואס הוא הנמוך ביותר. מי שלא סימנת לו קלף לא משחק קלף, ויושב אחרון.</p>
         {players.map((p, i) => (
           <div className="pl" key={i}>
             <input value={p.name} aria-label={"שם שחקן " + (i + 1)} placeholder={"שחקן " + (i + 1)} maxLength={14} onChange={(e) => change(i, { name: e.target.value })} />
@@ -406,6 +406,46 @@ function CardPick({ p, taken, onPick, onClose }) {
 const why = (names, l) => l.circled?.length
   ? names(l.circled) + (l.circled.length > 1 ? " עיגלו ל־" : " עיגל ל־") + l.target + ", הניקוד הגבוה מתחת ל־" + l.limit
   : "";
+// ═══ השולחן ═══
+// מקומות הישיבה לפי מספר השחקנים: [מלמעלה %, מימין %], בכיוון השעון לפי סדר החלוקה
+const SEATS = {
+  3: [[15, 50], [78, 22], [78, 78]],
+  4: [[15, 50], [50, 16.5], [85, 50], [50, 83.5]],
+  5: [[15, 50], [37, 16.5], [82, 27], [82, 73], [37, 83.5]],
+  6: [[15, 50], [34, 16.5], [67, 16.5], [85, 50], [67, 83.5], [34, 83.5]],
+};
+const at = ([t, r]) => ({ top: t + "%", right: r + "%" });
+const Chips = () => <svg className="chips-pic" viewBox="0 0 96 46" aria-hidden="true">{[[20, "#c9232d", 2], [48, "#2455b8", 3], [76, "#e8a61e", 2]].map(([x, c, n]) => Array.from({ length: n }, (_, k) => (
+  <g key={x + "-" + k} transform={"translate(" + x + " " + (36 - k * 8) + ")"}><ellipse rx="17" ry="8" cy="4" fill="#16271f" /><ellipse rx="17" ry="8" fill={c} /><ellipse rx="10" ry="4.4" fill="none" stroke="#fff8ec" strokeWidth="2" /></g>)))}</svg>;
+const shown = { id: null, rounds: -1, dealer: null }; // מה כבר הוצג במכשיר הזה, כדי להנפיש רק סיבוב חדש
+function Table({ game, st, onPlayer }) {
+  const key = game.id + "/" + game.rounds.length;
+  const last = st.log[st.log.length - 1];
+  const [fx, setFx] = useState(null);
+  const [dealer, setDealer] = useState(() => (shown.id === game.id && shown.dealer !== null ? shown.dealer : st.dealer));
+  useEffect(() => {
+    if (shown.id === game.id && game.rounds.length > shown.rounds) setFx(key);
+    Object.assign(shown, { id: game.id, rounds: game.rounds.length, dealer: st.dealer });
+    const t = setTimeout(() => setDealer(st.dealer), 350);
+    return () => clearTimeout(t);
+  }, [key, st.dealer]);
+  const pos = SEATS[st.order.length], seatOf = (i) => pos[st.order.indexOf(i)];
+  const circled = last?.circled || [], live = fx === key;
+  return (
+    <section className={"tbl" + (st.order.length > 4 ? " full" : "")} aria-label="השולחן">
+      <div className="felt-top" />
+      <div className="pot"><Chips />{st.pot === null ? <><small>עיגולים</small><b>{st.circles.reduce((a, b) => a + b, 0)}</b></> : <><small>קופה</small><b dir="ltr">{st.pot}₪</b></>}<small>עיגול מ־{st.limit}</small></div>
+      {live && circled.map((i) => <i className="fly" key={key + i} style={{ "--y": seatOf(i)[0] + "%", "--x": seatOf(i)[1] + "%" }} />)}
+      {st.order.map((i, k) => { const s = st.scores[i], f = s / st.limit; return (
+        <button className={"pr" + (live && circled.includes(i) ? " hit" : "")} key={i} onClick={() => onPlayer(i)}
+          style={{ ...at(pos[k]), "--p": Math.min(100, f * 100) + "%", "--r": f >= 0.8 ? "#f0303c" : f >= 0.5 ? "#ffb52e" : "#5fd08f" }}>
+          <span className="in"><b>{game.players[i].name}</b><strong>{s}</strong><Money v={st.totals[i]} /></span>
+          {circled.includes(i) && <u>עיגל</u>}
+        </button>); })}
+      <span className="deal" style={at(seatOf(dealer) || pos[0])}><i>מחלק</i></span>
+    </section>
+  );
+}
 function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistory, onPlayer, onEdit }) {
   const nm = (i) => game.players[i].name;
   const names = (a) => a.map(nm).join(", ");
@@ -416,22 +456,9 @@ function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistor
         <div><h1>סיבוב {st.no}</h1><p className="sync"><i className={online ? "on" : ""} />{online ? (readOnly ? "צפייה חיה" : "מסונכרן") : "אין חיבור, נשמר במכשיר"}</p></div>
         <div className="acts"><IconBtn d={I.stats} label="היסטוריה" onClick={onHistory} />{!readOnly && <IconBtn d={I.more} label="אפשרויות" onClick={onMenu} />}</div>
       </header>
-      <div className="facts">
-        <div><small>מחלק</small><b>{nm(st.dealer)}</b></div>
-        {st.pot === null ? <div><small>עיגולים</small><b>{st.circles.reduce((a, b) => a + b, 0)}</b></div> : <div><small>קופה</small><b dir="ltr">{st.pot}₪</b></div>}
-        <div><small>עיגול מ־</small><b>{st.limit}</b></div>
-      </div>
       {st.dbl && <p className="dbl">אחרי פריש: הנקודות בסיבוב הזה כפולות</p>}
-      <section className="board">
-        {st.order.map((i) => { const s = st.scores[i], left = st.limit - s; return (
-          <button className="pr" key={i} onClick={() => onPlayer(i)}>
-            <span className="who"><b>{nm(i)}</b>{game.players[i].card && <Card c={game.players[i].card} />}{st.dealer === i && <em>מחלק</em>}</span>
-            <span className="sc">{s}</span>
-            <span className="track"><i className={s >= LOW ? "hot" : ""} style={{ width: Math.min(100, (s / HIGH) * 100) + "%" }} /></span>
-            <span className="sub">{left > 0 ? "נשארו " + left : ""}{st.circles[i] > 0 && <u>{st.circles[i] === 1 ? "עיגול אחד" : st.circles[i] + " עיגולים"}</u>}</span>
-            <Money v={st.totals[i]} />
-          </button>); })}
-      </section>
+      <Table game={game} st={st} onPlayer={onPlayer} />
+      {st.log.length > 0 && <p className="near">{(() => { const m = Math.max(...st.scores.filter((v) => v < st.limit)), w = st.order.filter((i) => st.scores[i] === m); return (w.length > 1 ? "הכי קרובים" : "הכי קרוב") + " לעיגול: " + names(w) + ". " + (st.limit - m === 1 ? "נשארה נקודה אחת" : "נשארו " + (st.limit - m)) + "."; })()}</p>}
       {st.pot === null && st.circles.some(Boolean) && <p className="why">סכומי העיגולים שונים בין השחקנים, ולכן הם ייכנסו למאזן בסוף, לפי מי שמנצח.</p>}
       {last?.circled?.length > 0 && <p className="why">{why(names, last)}</p>}
       {st.log.length > 0 && <Rounds game={game} st={st} onEdit={readOnly ? null : onEdit} />}
@@ -543,6 +570,7 @@ function RoundEntry({ game, st, initial, later = 0, onClose, onSave }) {
 }
 
 // ═══ סיום ═══
+const Champ = ({ name }) => <div className="champ"><div className="rain" aria-hidden="true">{Array.from({ length: 14 }, (_, k) => <i key={k} style={{ right: 4 + ((k * 37) % 92) + "%", animationDelay: (k % 7) * 0.11 + "s", background: ["#c9232d", "#2455b8", "#e8a61e"][k % 3] }} />)}</div><p>ניצח במשחק</p><h1>{name}</h1><Chips /></div>;
 function Finish({ game, st, readOnly, onDone, onUndo, onEdit }) {
   const losers = st.order.filter((i) => i !== st.over);
   const [bets, setBets] = useState(() => Object.fromEntries(losers.map((i) => [i, game.stake?.[bingoKey(i, st.over)]]).filter((x) => x[1] !== undefined).map(([i, v]) => [i, String(v)])));
@@ -554,7 +582,7 @@ function Finish({ game, st, readOnly, onDone, onUndo, onEdit }) {
   const go = () => { const nx = losers.find((i) => i !== act && !bets[i]); if (bets[act] && nx !== undefined) setAct(nx); };
   return (
     <main className="page">
-      <div className="champ"><p>ניצח במשחק</p><h1>{nm(st.over)}</h1></div>
+      <Champ name={nm(st.over)} />
       {readOnly ? <p className="why">ממתינים להזנת עלויות המשחק.</p> : <>
         <section className="panel"><h2>כמה כל אחד משלם על המשחק?</h2>
           {preset && <p className="note">הסכומים מולאו לפי מה שנקבע בתחילת המשחק. אפשר לתקן.</p>}
@@ -582,7 +610,7 @@ function Summary({ game, st, readOnly, onNew, onReopen, onPlayer, onHistory, say
   return (
     <main className="page">
       <header className="top"><h1>סיכום</h1><IconBtn d={I.stats} label="היסטוריה" onClick={onHistory} /></header>
-      <div className="champ"><p>ניצח במשחק</p><h1>{nm(st.over)}</h1></div>
+      <Champ name={nm(st.over)} />
       <section className="board">{rank.map((i) => <button className="fin" key={i} onClick={() => onPlayer(i)}><span className="who"><b>{nm(i)}</b></span><Money v={st.totals[i]} big />
         <span className="sub">ניקוד {st.scores[i]}{Object.keys(CAT_LABEL).filter((c) => st.money[i][c]).map((c) => <span key={c}>{CAT_LABEL[c]} <Money v={st.money[i][c]} /></span>)}</span></button>)}</section>
       <section className="panel"><h2>מי מעביר למי</h2>{pay.length ? pay.map((p, k) => <p className="pay" key={k}><span><b>{nm(p.from)}</b> מעביר ל<b>{nm(p.to)}</b></span><b dir="ltr">{p.v}₪</b></p>) : <p className="note">כולם על אפס.</p>}
@@ -624,7 +652,7 @@ function History({ list, readOnly, onBack, onDelete, onClear }) {
 
 const CSS = `
 @import url("https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;800&family=Suez+One&display=swap");
-:root{--felt:#0c3b31;--felt2:#14503f;--line:#2b6a57;--on:#f1f5ee;--on2:#a9cabc;--card:#fbfbf7;--ink:#15211d;--ink2:#5a6a63;--rule:#dfe4db;--red:#b5261f;--green:#0c6b45;--gold:#f0bf4c}
+:root{--felt:#4a1024;--felt2:#6e2a40;--line:#7d3a4f;--on:#fff3e2;--on2:#f0c3ba;--card:#fff8ec;--ink:#32101b;--ink2:#75505c;--rule:#ecdccb;--red:#bd1f2b;--green:#0c6b45;--gold:#ffb52e}
 *{box-sizing:border-box}html,body{margin:0;background:var(--felt)}
 .app{min-height:100vh;min-height:100dvh;background:var(--felt);color:var(--on);font:500 16px/1.45 Rubik,system-ui,sans-serif;direction:rtl;-webkit-tap-highlight-color:transparent;font-variant-numeric:tabular-nums}
 .app button,.app input{font:inherit;color:inherit}.app button{cursor:pointer;border:0;background:none;touch-action:manipulation}
@@ -635,41 +663,45 @@ h1{font:400 30px/1.15 "Suez One",Rubik,serif}h2{font-size:18px;font-weight:700}h
 .top{display:flex;justify-content:space-between;align-items:center;min-height:52px;gap:8px}.acts{display:flex}.sp{width:44px}
 .icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px;flex:none}
 .sync{font-size:13px;color:var(--on2);display:flex;align-items:center;gap:6px}.sync i{width:8px;height:8px;border-radius:50%;background:var(--gold)}.sync i.on{background:#6fd8a4}
-.facts{display:grid;grid-template-columns:1.4fr 1fr 1fr;border-block:1px solid var(--line);padding:10px 0}.facts div+div{border-inline-start:1px solid var(--line);padding-inline-start:14px}.facts small{display:block;color:var(--on2);font-size:13px}.facts b{font-size:19px;font-weight:700}
-.dbl{background:var(--gold);color:#2b1f00;border-radius:10px;padding:10px 14px;font-weight:700}
+.dbl{background:var(--gold);color:#32101b;border-radius:10px;padding:10px 14px;font-weight:700}
 .board,.panel{background:var(--card);color:var(--ink);border-radius:14px}.panel{padding:16px;display:flex;flex-direction:column;gap:12px}
-.board{overflow:hidden}.pr,.fin{width:100%;display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:12px 16px;text-align:start;align-items:center}.pr+.pr,.fin+.fin{border-top:1px solid var(--rule)}
+.board{overflow:hidden}.fin{width:100%;display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:12px 16px;text-align:start;align-items:center}.fin+.fin{border-top:1px solid var(--rule)}
 .who{display:flex;align-items:center;gap:8px;min-width:0}.who b{font-size:18px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.who em{font-style:normal;font-size:12px;font-weight:700;background:var(--felt);color:var(--on);border-radius:6px;padding:2px 7px}
-.sc{justify-self:end;font-size:32px;font-weight:800;line-height:1}
-.track{grid-column:1/-1;height:8px;border-radius:4px;background:var(--rule);position:relative;margin:6px 0 4px}.track i{display:block;height:100%;border-radius:4px;background:var(--felt2);transition:width .5s ease}.track i.hot{background:#c4622a}.track:after{content:"";position:absolute;inset-inline-start:33.77%;top:-4px;bottom:-4px;width:2px;background:var(--ink)}
 .sub{font-size:13px;color:var(--ink2);display:flex;flex-wrap:wrap;gap:2px 12px}.sub u{text-decoration:none;color:var(--red);font-weight:700}
 .money{font-weight:700;white-space:nowrap;unicode-bidi:isolate}.money.up{color:var(--green)}.money.down{color:var(--red)}.money.zero{color:var(--ink2);font-weight:500}.money.big{font-size:22px;font-weight:800}
-.pc{font-weight:700;font-size:14px;border:1px solid #c9d0c6;border-radius:5px;padding:1px 5px;background:#fff;color:var(--ink);unicode-bidi:isolate}.pc.red,.app .red{color:var(--red)}
+.pc{font-weight:700;font-size:14px;border:1px solid #dcc7b5;border-radius:5px;padding:1px 5px;background:#fff;color:var(--ink);unicode-bidi:isolate}.pc.red,.app .red{color:var(--red)}
 .why{color:var(--on);font-size:15px;border-inline-start:3px solid var(--gold);padding-inline-start:12px}.why.in{color:var(--ink)}
 .note{color:var(--ink2);font-size:14px}.lbl{font-size:14px;font-weight:700}.err{color:var(--red);font-weight:700}
 .page>:last-child:not(.dock){margin-bottom:calc(28px + env(safe-area-inset-bottom))}.dock{position:sticky;bottom:0;margin:auto -16px 0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px;background:var(--felt);border-top:1px solid var(--line);z-index:5}
-.app .btn{min-height:52px;border-radius:12px;padding:0 20px;font-weight:700;font-size:17px;background:var(--felt);color:var(--on)}.app .btn.wide{flex:1}.app .btn.gold{background:var(--gold);color:#2b1f00}.app .btn.felt{background:var(--felt2)}.app .btn.small{min-height:44px;font-size:15px;padding:0 16px}.app .btn.ghost{background:var(--rule);color:var(--ink)}.app .btn.danger{background:var(--red)}.app .btn.edit{width:100%;margin-top:10px;min-height:46px;font-size:16px}.app .btn:disabled{background:var(--felt2);color:var(--on2);cursor:default}
+.app .btn{min-height:52px;border-radius:12px;padding:0 20px;font-weight:700;font-size:17px;background:var(--felt);color:var(--on)}.app .btn.wide{flex:1}.app .btn.gold{background:var(--gold);color:#32101b}.app .btn.felt{background:var(--felt2)}.app .btn.small{min-height:44px;font-size:15px;padding:0 16px}.app .btn.ghost{background:var(--rule);color:var(--ink)}.app .btn.danger{background:var(--red)}.app .btn.edit{width:100%;margin-top:10px;min-height:46px;font-size:16px}.app .btn:disabled{background:var(--felt2);color:var(--on2);cursor:default}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .app .link{min-height:44px;text-align:start;text-decoration:underline;text-underline-offset:3px;color:var(--felt2);font-weight:500;font-size:15px}.app .link.red{color:var(--red)}
-.pl{display:flex;gap:8px;align-items:center}.app input{min-width:0;border:1px solid #b9c3ba;border-radius:10px;background:#fff;height:48px;padding:0 12px;color:var(--ink);font-size:17px}.pl input{flex:1}.pl .icon{margin-inline-start:-6px;width:40px;color:var(--ink2)}
-.cardbtn{height:48px;min-width:64px;border-radius:10px;border:1px dashed #8d9b91!important;color:var(--ink2)!important}.cardbtn.has{border:0!important}.cardbtn .pc{font-size:19px;padding:9px 9px}
-.chips{display:flex;flex-wrap:wrap;gap:8px}.app .chip{min-height:44px;border-radius:10px;padding:0 14px;background:#e9ede5}.app [aria-pressed=true]{background:var(--felt)!important;color:var(--on)!important}
-.terms{display:flex;flex-direction:column;gap:10px}.trow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;align-items:center}.trow input{width:100%;text-align:center;padding:0 4px;font-weight:700}.trow input::placeholder{color:#6f7d75;font-weight:400}.tpair{border-top:1px solid var(--rule);padding-top:12px;display:flex;flex-direction:column;gap:8px}.terms h3{font-size:16px}.trow.head{font-size:13px;line-height:1.15;align-items:end;color:var(--ink2);text-align:center;margin-bottom:-6px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c4622a;margin-inline-start:7px;vertical-align:middle}
-.vals{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.vals button,.suits button{min-height:52px;border-radius:10px;background:#e9ede5!important;font-weight:700;font-size:19px}.vals button:disabled,.suits button:disabled{opacity:.3;cursor:default}
+.pl{display:flex;gap:8px;align-items:center}.app input{min-width:0;border:1px solid #cfb7a4;border-radius:10px;background:#fff;height:48px;padding:0 12px;color:var(--ink);font-size:17px}.pl input{flex:1}.pl .icon{margin-inline-start:-6px;width:40px;color:var(--ink2)}
+.cardbtn{height:48px;min-width:64px;border-radius:10px;border:1px dashed #b08f82!important;color:var(--ink2)!important}.cardbtn.has{border:0!important}.cardbtn .pc{font-size:19px;padding:9px 9px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}.app .chip{min-height:44px;border-radius:10px;padding:0 14px;background:#f3e3d0}.app [aria-pressed=true]{background:var(--felt)!important;color:var(--on)!important}
+.terms{display:flex;flex-direction:column;gap:10px}.trow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;align-items:center}.trow input{width:100%;text-align:center;padding:0 4px;font-weight:700}.trow input::placeholder{color:#8a6b70;font-weight:400}.tpair{border-top:1px solid var(--rule);padding-top:12px;display:flex;flex-direction:column;gap:8px}.terms h3{font-size:16px}.trow.head{font-size:13px;line-height:1.15;align-items:end;color:var(--ink2);text-align:center;margin-bottom:-6px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#c4622a;margin-inline-start:7px;vertical-align:middle}
+.vals{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.vals button,.suits button{min-height:52px;border-radius:10px;background:#f3e3d0!important;font-weight:700;font-size:19px}.vals button:disabled,.suits button:disabled{opacity:.3;cursor:default}
 .suits{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.suits button{font-size:28px;line-height:1.1;padding:8px 0}.suits small{display:block;font-size:13px;font-weight:700}
-.winners{display:flex;flex-direction:column;gap:8px}.winners button{min-height:60px;border-radius:12px;background:#e9ede5;padding:0 18px;font-size:20px;font-weight:700;display:flex;justify-content:space-between;align-items:center}.winners small{font-weight:500;color:var(--ink2)}.winners [aria-pressed=true] small{color:var(--on2)}
-.pts{display:flex;flex-direction:column;gap:6px}.pts button{min-height:46px;border-radius:10px;padding:0 14px;display:flex;justify-content:space-between;align-items:center;background:#f0f3ec}.pts b{font-size:19px}.pts b.empty{opacity:.35}
-.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.pad button{min-height:54px;border-radius:12px;background:#e1e7dc;font-size:24px;font-weight:700}.pad button:active{background:#cbd5c6}.app .pad .go{background:var(--felt);color:var(--on);font-size:18px}.app .pad .nd{grid-column:1/-1;font-size:17px;min-height:48px}.pad button:disabled{opacity:.45}
-.tog{display:flex;justify-content:space-between;align-items:center;min-height:56px;text-align:start;gap:12px;padding:0}.tog small{display:block;color:var(--ink2);font-size:14px;font-weight:400}.tog i{width:52px;height:30px;border-radius:15px;background:#b9c3ba;position:relative;flex:none;transition:background .15s}.tog i:after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:inset-inline-start .15s}.tog[aria-checked=true] i{background:var(--green)}.tog[aria-checked=true] i:after{inset-inline-start:25px}
+.winners{display:flex;flex-direction:column;gap:8px}.winners button{min-height:60px;border-radius:12px;background:#f3e3d0;padding:0 18px;font-size:20px;font-weight:700;display:flex;justify-content:space-between;align-items:center}.winners small{font-weight:500;color:var(--ink2)}.winners [aria-pressed=true] small{color:var(--on2)}
+.pts{display:flex;flex-direction:column;gap:6px}.pts button{min-height:46px;border-radius:10px;padding:0 14px;display:flex;justify-content:space-between;align-items:center;background:#f8ebda}.pts b{font-size:19px}.pts b.empty{opacity:.35}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.pad button{min-height:54px;border-radius:12px;background:#f0dcc6;font-size:24px;font-weight:700}.pad button:active{background:#e2c6aa}.app .pad .go{background:var(--felt);color:var(--on);font-size:18px}.app .pad .nd{grid-column:1/-1;font-size:17px;min-height:48px}.pad button:disabled{opacity:.45}
+.tog{display:flex;justify-content:space-between;align-items:center;min-height:56px;text-align:start;gap:12px;padding:0}.tog small{display:block;color:var(--ink2);font-size:14px;font-weight:400}.tog i{width:52px;height:30px;border-radius:15px;background:#cfb7a4;position:relative;flex:none;transition:background .15s}.tog i:after{content:"";position:absolute;top:3px;inset-inline-start:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:inset-inline-start .15s}.tog[aria-checked=true] i{background:var(--green)}.tog[aria-checked=true] i:after{inset-inline-start:25px}
 table{border-collapse:collapse;width:100%}.scroll{overflow-x:auto;margin:0 -16px;padding:0 16px}
 .rounds th,.rounds td{padding:7px 4px;text-align:center;border-bottom:1px solid var(--rule)}.rounds thead th{font-size:13px;font-weight:700}.rounds td small{display:block;font-size:12px;color:var(--ink2);line-height:1.2}.rounds td b{font-size:16px}.rounds .win small{color:var(--green);font-weight:700}.rounds tbody tr{cursor:pointer}.rounds th button{min-width:32px;min-height:40px;color:var(--ink2)}.rounds .par{color:var(--ink2)}
-.circ{display:inline-block;min-width:32px;border:2px solid var(--red);border-radius:16px;padding:0 5px;line-height:1.5;text-align:center}.det td{text-align:start!important;background:#f0f3ec;font-size:14px;padding:10px 12px!important}
+.circ{display:inline-block;min-width:32px;border:2px solid var(--red);border-radius:16px;padding:0 5px;line-height:1.5;text-align:center}.det td{text-align:start!important;background:#f8ebda;font-size:14px;padding:10px 12px!important}
 .pre th{text-align:start;font-weight:700;padding:9px 0}.pre td{padding:9px 0 9px 6px}.pre tr+tr{border-top:1px solid var(--rule)}.pre .eq{color:var(--ink2);font-size:14px;text-align:center}.pre .res{text-align:center;white-space:nowrap}.pre .res b{font-size:19px}.pre s{color:var(--ink2);font-size:14px}.pre td:last-child{text-align:end}
 .all th,.all td{padding:9px 10px;text-align:center;white-space:nowrap;border-bottom:1px solid var(--rule)}.all thead th{font-size:13px;color:var(--ink2)}.all th:first-child{text-align:start;padding-inline-start:0}
-.champ{text-align:center;padding:14px 0 6px}.champ p{color:var(--on2)}.champ h1{font-size:52px;color:var(--gold)}
+.tbl{position:relative;height:clamp(390px,54vh,500px);margin:6px -16px 8px;flex:none}.felt-top{position:absolute;inset:15% 17% 14%;border-radius:50%/42%;background:#1f6b4c;border:13px solid #7c4322;box-shadow:0 0 0 3px #a8683a,0 12px 0 #2b0814}.felt-top:before{content:"";position:absolute;inset:9px;border:2px solid #4f9473;border-radius:50%/42%}
+.pot{position:absolute;inset:0 30%;display:grid;place-content:center;justify-items:center;pointer-events:none}.pot b{font:400 34px/1.05 "Suez One",Rubik,serif}.pot small{font-size:14px;color:#d6ebdf}.chips-pic{width:88px;display:block}
+.app .pr{position:absolute;width:112px;height:112px;margin:-56px -56px 0 0;border-radius:50%;padding:8px;background:conic-gradient(var(--r) var(--p),#7d3a4f 0);box-shadow:0 5px 0 #2b0814}.pr .in{width:100%;height:100%;border-radius:50%;background:var(--card);color:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center}.pr .in b{font-size:15px;line-height:1.15;max-width:82px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pr .in strong{font:400 38px/1 "Suez One",Rubik,serif}.pr .in .money{font-size:13px;line-height:1.2}
+.pr u{position:absolute;bottom:-11px;left:50%;transform:translateX(-50%);background:var(--red);color:#fff;border-radius:20px;text-decoration:none;font-size:13px;font-weight:700;padding:2px 11px}.pr.hit{animation:pop .5s .2s}
+.deal{position:absolute;width:0;height:0;transition:top .9s ease-in-out,right .9s ease-in-out;pointer-events:none}.deal i{position:absolute;bottom:45px;left:0;transform:translateX(-50%);font-style:normal;font-size:13px;font-weight:700;line-height:1.3;background:var(--gold);color:#32101b;border-radius:20px;padding:2px 11px;white-space:nowrap}
+.fly{position:absolute;width:30px;height:30px;margin:-15px -15px 0 0;border-radius:50%;background:#c9232d;border:4px dashed #fff8ec;top:50%;right:50%;opacity:0;z-index:3;animation:fly 1s .45s ease-in backwards}@keyframes fly{0%{top:var(--y);right:var(--x);opacity:1}90%{opacity:1}}@keyframes pop{50%{scale:1.12}}
+.near{text-align:center;color:var(--on2);font-size:15px}
+.champ{text-align:center;padding:14px 0 6px;position:relative}.champ .chips-pic{margin:8px auto 0;width:120px}.rain i{position:absolute;top:0;width:24px;height:24px;border-radius:50%;border:4px dashed #fff8ec;opacity:0;animation:rain 1.3s ease-in backwards}@keyframes rain{0%{transform:translateY(-70px);opacity:0}15%{opacity:1}85%{opacity:1}to{transform:translateY(150px);opacity:0}}.champ p{color:var(--on2)}.champ h1{font-size:52px;color:var(--gold)}
 .pay{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--rule)}.fin .sub{grid-column:1/-1}
 .gm{border-bottom:1px solid var(--rule)}.gm>button{width:100%;min-height:52px;display:flex;justify-content:space-between;align-items:center;padding:0}.gm span{color:var(--ink2);font-size:14px}.gm div p{display:flex;justify-content:space-between;padding:5px 0}
-.veil{position:fixed;inset:0;background:rgba(3,18,14,.66);z-index:20;display:flex;align-items:flex-end;justify-content:center}.sheet{background:var(--card);color:var(--ink);width:100%;max-width:560px;max-height:88vh;overflow:auto;border-radius:18px 18px 0 0;padding:12px 16px calc(20px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;animation:up .2s ease-out}.sheet header{display:flex;justify-content:space-between;align-items:center}
+.veil{position:fixed;inset:0;background:rgba(30,5,14,.72);z-index:20;display:flex;align-items:flex-end;justify-content:center}.sheet{background:var(--card);color:var(--ink);width:100%;max-width:560px;max-height:88vh;overflow:auto;border-radius:18px 18px 0 0;padding:12px 16px calc(20px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;animation:up .2s ease-out}.sheet header{display:flex;justify-content:space-between;align-items:center}
 @keyframes up{from{transform:translateY(30px);opacity:0}}
 .menu button{width:100%;min-height:54px;display:flex;align-items:center;gap:14px;font-size:17px;text-align:start;border-bottom:1px solid var(--rule);padding:0}
 .cats div{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--rule)}.cats .sum{border:0;font-weight:700;align-items:center}.lg p{display:flex;justify-content:space-between;font-size:15px;padding:3px 0}
@@ -683,14 +715,14 @@ function setupHomeScreen() {
   if (document.querySelector("link[rel=apple-touch-icon]")) return;
   const c = document.createElement("canvas"); c.width = c.height = 180;
   const x = c.getContext("2d"); if (!x) return;
-  x.fillStyle = "#0c3b31"; x.fillRect(0, 0, 180, 180);
-  x.translate(90, 90); x.rotate(-0.14); x.fillStyle = "#fbfbf7"; x.fillRect(-42, -58, 84, 116);
-  x.fillStyle = "#b5261f"; x.textAlign = "center"; x.textBaseline = "middle"; x.font = "800 50px Arial"; x.fillText("51", 0, 4);
+  x.fillStyle = "#4a1024"; x.fillRect(0, 0, 180, 180);
+  x.translate(90, 90); x.rotate(-0.14); x.fillStyle = "#fff8ec"; x.fillRect(-42, -58, 84, 116);
+  x.fillStyle = "#bd1f2b"; x.textAlign = "center"; x.textBaseline = "middle"; x.font = "800 50px Arial"; x.fillText("51", 0, 4);
   const add = (t, a) => { const e = document.createElement(t); Object.entries(a).forEach(([k, v]) => e.setAttribute(k, v)); document.head.appendChild(e); };
   add("link", { rel: "apple-touch-icon", href: c.toDataURL() });
   add("meta", { name: "apple-mobile-web-app-capable", content: "yes" });
   add("meta", { name: "apple-mobile-web-app-title", content: "רמי" });
-  add("meta", { name: "theme-color", content: "#0c3b31" });
+  add("meta", { name: "theme-color", content: "#4a1024" });
   document.querySelector("meta[name=viewport]")?.setAttribute("content", "width=device-width, initial-scale=1, viewport-fit=cover");
 }
 
