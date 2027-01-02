@@ -15,10 +15,19 @@ export const PAY = { circle: 50, joker: 100, first: 50, bingo: 150, color: 100, 
 //  1. שניים ומעלה מתחת ל-51: כל מי שעל 51+ מעגל לגבוה שמתחת ל-51.
 //  2. אחרת: מי שעל 151+ מעגל לגבוה שמתחת ל-151.
 //  3. נשאר רק אחד מתחת ל-151: הוא ניצח במשחק.
-export function applyCircles(s) {
+//  4. בשלב ה-51 (שניים ומעלה היו מתחת ל-51 כשהסיבוב התחיל), מי שלא הוריד יד חייב לעגל
+//     לגבוה מבין מי שלא מעגל, גם אם אחרי הסיבוב נשאר רק אחד מתחת ל-51.
+//     אם אף מפסיד לא הוריד יד, אין למי לעגל והניקוד נשאר.
+export function applyCircles(s, notDown = []) {
   const idx = s.map((_, i) => i);
   const low = idx.filter((i) => s[i] < LOW);
   const limit = low.length >= 2 ? LOW : HIGH;
+  if (limit === HIGH && notDown.length) {
+    const stay = idx.filter((i) => s[i] < HIGH && !notDown.includes(i));
+    const target = Math.max(...stay.map((i) => s[i]));
+    const circled = idx.filter((i) => !stay.includes(i) && s[i] > target);
+    if (stay.length >= 2 && circled.length) return { scores: s.map((v, i) => (circled.includes(i) ? target : v)), circled, limit, target, over: null, forced: true };
+  }
   const safe = idx.filter((i) => s[i] < limit);
   if (limit === HIGH && safe.length === 1) return { scores: [...s], circled: [], limit, target: null, over: safe[0] };
   const target = Math.max(...safe.map((i) => s[i]));
@@ -77,11 +86,12 @@ export function replay(game) {
     if (r.joker) collect(W, "joker", "ג׳וקר חופשי", () => PAY.joker);
     if (r.fell && game.players[r.fell.to]?.card)
       collect(r.fell.to, "card", { bingo: "בינגו ", same: "קלף בצבע דומה ", diff: "קלף בצבע הפוך " }[cardKind(game.players[r.fell.to].card.suit, r.fell.suit)] + r.fell.suit, (i) => (game.players[i].card ? cardAmount(game, r.fell.to, i, r.fell.suit) : 0));
-    const c = applyCircles(raw);
+    const stage51 = before.filter((v) => v < LOW).length >= 2;
+    const c = applyCircles(raw, stage51 ? all.filter((i) => i !== W && (r.noDrop?.[i] || Number(r.pts?.[i]) === PAY.noDrop)) : []);
     c.circled.forEach((i) => { circles[i]++; items.push({ i, cat: "circles", val: 0, label: "עיגול ל־" + c.target }); });
     scores = c.scores;
     if (c.over !== null) over = c.over;
-    log.push({ no: k + 1, dealer, winner: W, mult, before, added, raw, after: scores, circled: c.circled, limit: c.limit, target: c.target, noDrop: r.noDrop || {}, items });
+    log.push({ no: k + 1, dealer, winner: W, mult, before, added, raw, after: scores, circled: c.circled, limit: c.limit, target: c.target, forced: !!c.forced, noDrop: r.noDrop || {}, items });
   });
   const uni = uniformCircle(game), done = !!game.finish && over !== null;
   const potFor = (w) => all.reduce((x, i) => (i === w ? x : x + circles[i] * circleAmount(game, i, w)), 0);
@@ -404,7 +414,7 @@ function CardPick({ p, taken, onPick, onClose }) {
 
 // ═══ לוח המשחק ═══
 const why = (names, l) => l.circled?.length
-  ? names(l.circled) + (l.circled.length > 1 ? " עיגלו ל־" : " עיגל ל־") + l.target + ", הניקוד הגבוה מתחת ל־" + l.limit
+  ? names(l.circled) + (l.circled.length > 1 ? " עיגלו ל־" : " עיגל ל־") + l.target + (l.forced ? ", הניקוד הגבוה מבין מי שלא עיגל (עיגול חובה בשלב ה־51)" : ", הניקוד הגבוה מתחת ל־" + l.limit)
   : "";
 // ═══ השולחן ═══
 // מקומות הישיבה לפי מספר השחקנים: [מלמעלה %, מימין %], בכיוון השעון לפי סדר החלוקה
