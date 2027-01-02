@@ -100,6 +100,15 @@ export function replay(game) {
   return { scores, money, totals, circles, pot, potFor, dbl, over, log, order, dealer: order[game.rounds.length % n], no: game.rounds.length + 1, limit };
 }
 
+// אחרי עריכת סיבוב ישן: אם המשחק נגמר מוקדם יותר, הסיבובים שאחרי הסיום יורדים
+export function trimRounds(game) {
+  for (let k = 1; k < game.rounds.length; k++) {
+    const g = { ...game, rounds: game.rounds.slice(0, k), finish: null };
+    if (replay(g).over !== null) return g.rounds;
+  }
+  return game.rounds;
+}
+
 export function settle(totals) {
   const owe = totals.map((v, i) => ({ i, v })).filter((x) => x.v < 0).map((x) => ({ i: x.i, v: -x.v })).sort((a, b) => b.v - a.v);
   const get = totals.map((v, i) => ({ i, v })).filter((x) => x.v > 0).sort((a, b) => b.v - a.v);
@@ -397,7 +406,7 @@ function CardPick({ p, taken, onPick, onClose }) {
 const why = (names, l) => l.circled?.length
   ? names(l.circled) + (l.circled.length > 1 ? " עיגלו ל־" : " עיגל ל־") + l.target + ", הניקוד הגבוה מתחת ל־" + l.limit
   : "";
-function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistory, onPlayer }) {
+function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistory, onPlayer, onEdit }) {
   const nm = (i) => game.players[i].name;
   const names = (a) => a.map(nm).join(", ");
   const last = st.log[st.log.length - 1];
@@ -425,12 +434,12 @@ function Board({ game, st, readOnly, online, onRound, onParish, onMenu, onHistor
       </section>
       {st.pot === null && st.circles.some(Boolean) && <p className="why">סכומי העיגולים שונים בין השחקנים, ולכן הם ייכנסו למאזן בסוף, לפי מי שמנצח.</p>}
       {last?.circled?.length > 0 && <p className="why">{why(names, last)}</p>}
-      {st.log.length > 0 && <Rounds game={game} st={st} />}
+      {st.log.length > 0 && <Rounds game={game} st={st} onEdit={readOnly ? null : onEdit} />}
       {!readOnly && <div className="dock"><button className="btn felt" onClick={onParish}>פריש</button><button className="btn gold wide" onClick={onRound}>הזן סיבוב</button></div>}
     </main>
   );
 }
-function Rounds({ game, st }) {
+function Rounds({ game, st, onEdit }) {
   const [open, setOpen] = useState(null);
   const names = (a) => a.map((i) => game.players[i].name).join(", ");
   return (
@@ -449,9 +458,10 @@ function Rounds({ game, st }) {
             {Object.keys(l.noDrop).some((i) => l.noDrop[i]) && <p>לא הורידו: {names(Object.keys(l.noDrop).filter((i) => l.noDrop[i]))}.</p>}
             {l.circled.length > 0 ? <p>{why(names, l)}.</p> : <p>לא היה עיגול בסיבוב הזה.</p>}
             {l.items.filter((x) => x.cat !== "circles" && x.val > 0).map((x, k) => <p key={k}>{x.label}: {game.players[x.i].name} <Money v={x.val} /></p>)}
+            {onEdit && <button className="btn edit" onClick={() => onEdit(l.no - 1)}>ערוך את סיבוב {l.no}</button>}
           </td></tr>])}</tbody>
       </table></div>
-      <p className="note">מספר בתוך עיגול אדום: השחקן עיגל לניקוד הזה. לחיצה על שורה פותחת פירוט.</p>
+      <p className="note">מספר בתוך עיגול אדום: השחקן עיגל לניקוד הזה. לחיצה על שורה פותחת פירוט{onEdit ? " ועריכה" : ""}.</p>
     </section>
   );
 }
@@ -469,14 +479,14 @@ function PlayerSheet({ game, st, i, onClose }) {
 }
 
 // ═══ הזנת סיבוב ═══
-function RoundEntry({ game, st, onClose, onSave }) {
-  const [step, setStep] = useState(0);
-  const [W, setW] = useState(null);
-  const [pts, setPts] = useState({});
-  const [noDrop, setNoDrop] = useState({});
-  const [joker, setJoker] = useState(false);
-  const [fell, setFell] = useState(null);
-  const [act, setAct] = useState(null);
+function RoundEntry({ game, st, initial, later = 0, onClose, onSave }) {
+  const [step, setStep] = useState(initial ? 1 : 0);
+  const [W, setW] = useState(initial ? initial.winner : null);
+  const [pts, setPts] = useState(() => (initial ? Object.fromEntries(st.order.filter((i) => i !== initial.winner && !initial.noDrop?.[i]).map((i) => [i, String(initial.pts?.[i] ?? 0)])) : {}));
+  const [noDrop, setNoDrop] = useState(() => ({ ...initial?.noDrop }));
+  const [joker, setJoker] = useState(!!initial?.joker);
+  const [fell, setFell] = useState(initial?.fell || null);
+  const [act, setAct] = useState(() => (initial ? st.order.find((i) => i !== initial.winner) : null));
   // ירידת שורה אוטומטית: אחרי שתי ספרות כמעט מיד, אחרי ספרה אחת מחכים רגע לספרה נוספת
   const timer = useRef(null), fresh = useRef(true);
   const stop = () => clearTimeout(timer.current);
@@ -501,10 +511,11 @@ function RoundEntry({ game, st, onClose, onSave }) {
   const pl = pre && pre.log[pre.log.length - 1];
   return (
     <main className="page entry">
-      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={() => { stop(); fresh.current = true; if (step) setStep(step - 1); else onClose(); }} /><h1>סיבוב {st.no}</h1><IconBtn d={I.close} label="ביטול הסיבוב" onClick={onClose} /></header>
+      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={() => { stop(); fresh.current = true; if (step) setStep(step - 1); else onClose(); }} /><h1>{initial ? "עריכת סיבוב " : "סיבוב "}{st.no}</h1><IconBtn d={I.close} label={initial ? "ביטול העריכה" : "ביטול הסיבוב"} onClick={onClose} /></header>
       {st.dbl && <p className="dbl">הקלד נקודות רגילות. ההכפלה אוטומטית.</p>}
+      {initial && step < 2 && <p className="why">{step === 1 ? "לחץ על שחקן והקלד מספר חדש. המנצח היה " + nm(W) + ", ולשינוי לחץ על החץ למעלה. כשסיימת לחץ הבא." : "בחר מי ניצח. שאר הנקודות נשמרות."}</p>}
       {step === 0 && <section className="panel"><h2>מי ניצח בסיבוב?</h2>
-        <div className="winners">{st.order.map((i) => <button key={i} aria-pressed={W === i} onClick={() => { if (W !== i) { setPts({}); setNoDrop({}); } setW(i); focus(st.order.find((x) => x !== i)); setStep(1); }}>{nm(i)}<small>{st.scores[i]}</small></button>)}</div></section>}
+        <div className="winners">{st.order.map((i) => <button key={i} aria-pressed={W === i} onClick={() => { const p = { ...pts }, d = { ...noDrop }; delete p[i]; delete d[i]; setPts(p); setNoDrop(d); setW(i); const rest = st.order.filter((x) => x !== i); focus(rest.find((x) => !filled(x, p, d)) ?? rest[0]); setStep(1); }}>{nm(i)}<small>{st.scores[i]}</small></button>)}</div></section>}
       {step === 1 && <section className="panel"><h2>כמה נקודות נשארו ביד?</h2>
         <div className="pts">{losers.map((i) => <button key={i} aria-pressed={act === i} onClick={() => focus(i)}><span>{nm(i)}</span><b className={filled(i) ? "" : "empty"}>{noDrop[i] ? "לא הוריד · 100" : pts[i] || "0"}</b></button>)}</div>
         <Pad value={noDrop[act] ? "" : pts[act] || ""} onChange={type}
@@ -523,15 +534,16 @@ function RoundEntry({ game, st, onClose, onSave }) {
           <table className="pre"><tbody>{st.order.map((i) => { const d = pre.totals[i] - st.totals[i]; return <tr key={i}><th scope="row">{nm(i)}</th><td dir="ltr" className="eq">{i === W ? "ניצח" : pl.before[i] + " + " + pl.added[i]}</td>
             <td dir="ltr" className="res">{pl.raw[i] !== pl.after[i] && <s>{pl.raw[i]}</s>} <b className={pl.circled.includes(i) ? "circ" : ""}>{pl.after[i]}</b></td><td><Money v={d} /></td></tr>; })}</tbody></table>
           <p className="why in">{pre.over !== null ? nm(pre.over) + " נשאר לבד מתחת ל־151 ומנצח במשחק." : pl.circled.length ? why((a) => a.map(nm).join(", "), pl) + "." : "אין עיגול בסיבוב הזה."}</p>
+          {later > 0 && <p className="note">{pre.over !== null ? "הסיבובים שאחריו יימחקו, כי המשחק נגמר כאן." : "הסיבובים שאחריו יחושבו מחדש לפי התיקון."}</p>}
         </section>
-        <div className="dock"><button className="btn gold wide" disabled={!!fell && !fell.suit} onClick={() => onSave(round)}>{fell && !fell.suit ? "השלם את פרטי הקלף" : "שמור סיבוב"}</button></div>
+        <div className="dock"><button className="btn gold wide" disabled={!!fell && !fell.suit} onClick={() => onSave(round)}>{fell && !fell.suit ? "השלם את פרטי הקלף" : initial ? "שמור תיקון" : "שמור סיבוב"}</button></div>
       </>}
     </main>
   );
 }
 
 // ═══ סיום ═══
-function Finish({ game, st, readOnly, onDone, onUndo }) {
+function Finish({ game, st, readOnly, onDone, onUndo, onEdit }) {
   const losers = st.order.filter((i) => i !== st.over);
   const [bets, setBets] = useState(() => Object.fromEntries(losers.map((i) => [i, game.stake?.[bingoKey(i, st.over)]]).filter((x) => x[1] !== undefined).map(([i, v]) => [i, String(v)])));
   const [act, setAct] = useState(losers.find((i) => !bets[i]) ?? losers[0]);
@@ -550,6 +562,7 @@ function Finish({ game, st, readOnly, onDone, onUndo }) {
           <Pad value={bets[act] || ""} onChange={(v) => setBets({ ...bets, [act]: v })} onNext={go} extra={<button className="nd" dir="rtl" disabled={!bets[act]} onClick={() => setBets(Object.fromEntries(losers.map((i) => [i, bets[act]])))}>אותו סכום לכולם</button>} />
           <p className="why in">{nm(st.over)} מקבל {sum + st.potFor(st.over)}₪: משחק {sum}₪ ועיגולים {st.potFor(st.over)}₪{st.circles[st.over] > 0 ? " (העיגולים שלו מתבטלים)" : ""}.</p>
           <button className="link" onClick={onUndo}>טעות בסיבוב האחרון? מחק והזן שוב</button></section>
+        <Rounds game={game} st={st} onEdit={onEdit} />
         <div className="dock"><button className="btn gold wide" disabled={!all} onClick={() => onDone(bets)}>{all ? "לסיכום" : "הזן סכום לכולם"}</button></div></>}
     </main>
   );
@@ -617,7 +630,7 @@ const CSS = `
 .app button,.app input{font:inherit;color:inherit}.app button{cursor:pointer;border:0;background:none;touch-action:manipulation}
 .app :focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 .app h1,.app h2,.app h3,.app p,.app dl,.app dd{margin:0}
-.page{max-width:560px;margin:0 auto;padding:calc(12px + env(safe-area-inset-top)) 16px calc(112px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px}
+.page{max-width:560px;min-height:100vh;min-height:100dvh;margin:0 auto;padding:calc(12px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));display:flex;flex-direction:column;gap:14px}
 h1{font:400 30px/1.15 "Suez One",Rubik,serif}h2{font-size:18px;font-weight:700}h3{font-size:14px}
 .top{display:flex;justify-content:space-between;align-items:center;min-height:52px;gap:8px}.acts{display:flex}.sp{width:44px}
 .icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px;flex:none}
@@ -634,8 +647,8 @@ h1{font:400 30px/1.15 "Suez One",Rubik,serif}h2{font-size:18px;font-weight:700}h
 .pc{font-weight:700;font-size:14px;border:1px solid #c9d0c6;border-radius:5px;padding:1px 5px;background:#fff;color:var(--ink);unicode-bidi:isolate}.pc.red,.app .red{color:var(--red)}
 .why{color:var(--on);font-size:15px;border-inline-start:3px solid var(--gold);padding-inline-start:12px}.why.in{color:var(--ink)}
 .note{color:var(--ink2);font-size:14px}.lbl{font-size:14px;font-weight:700}.err{color:var(--red);font-weight:700}
-.dock{position:fixed;inset-inline:0;bottom:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px;max-width:560px;margin:0 auto;background:var(--felt);border-top:1px solid var(--line);z-index:5}
-.app .btn{min-height:52px;border-radius:12px;padding:0 20px;font-weight:700;font-size:17px;background:var(--felt);color:var(--on)}.app .btn.wide{flex:1}.app .btn.gold{background:var(--gold);color:#2b1f00}.app .btn.felt{background:var(--felt2)}.app .btn.small{min-height:44px;font-size:15px;padding:0 16px}.app .btn.ghost{background:var(--rule);color:var(--ink)}.app .btn.danger{background:var(--red)}.app .btn:disabled{background:var(--felt2);color:var(--on2);cursor:default}
+.page>:last-child:not(.dock){margin-bottom:calc(28px + env(safe-area-inset-bottom))}.dock{position:sticky;bottom:0;margin:auto -16px 0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px;background:var(--felt);border-top:1px solid var(--line);z-index:5}
+.app .btn{min-height:52px;border-radius:12px;padding:0 20px;font-weight:700;font-size:17px;background:var(--felt);color:var(--on)}.app .btn.wide{flex:1}.app .btn.gold{background:var(--gold);color:#2b1f00}.app .btn.felt{background:var(--felt2)}.app .btn.small{min-height:44px;font-size:15px;padding:0 16px}.app .btn.ghost{background:var(--rule);color:var(--ink)}.app .btn.danger{background:var(--red)}.app .btn.edit{width:100%;margin-top:10px;min-height:46px;font-size:16px}.app .btn:disabled{background:var(--felt2);color:var(--on2);cursor:default}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .app .link{min-height:44px;text-align:start;text-decoration:underline;text-underline-offset:3px;color:var(--felt2);font-weight:500;font-size:15px}.app .link.red{color:var(--red)}
 .pl{display:flex;gap:8px;align-items:center}.app input{min-width:0;border:1px solid #b9c3ba;border-radius:10px;background:#fff;height:48px;padding:0 12px;color:var(--ink);font-size:17px}.pl input{flex:1}.pl .icon{margin-inline-start:-6px;width:40px;color:var(--ink2)}
@@ -689,6 +702,7 @@ export default function App() {
   const [sheet, setSheet] = useState(null);
   const [player, setPlayer] = useState(null);
   const startedAt = useRef(null);
+  const [editing, setEditing] = useState(null);
   const readOnly = new URLSearchParams(location.search).has("view");
   const st = game ? replay(game) : null;
   const close = useCallback(() => { setSheet(null); setPlayer(null); }, []);
@@ -711,6 +725,12 @@ export default function App() {
   const saveRound = (r) => {
     if (startedAt.current !== stamp()) { say("מישהו כבר הזין סיבוב ממכשיר אחר. בדוק את הלוח לפני שמזינים שוב."); return go("main"); }
     save({ ...game, rounds: [...game.rounds, r] }); go("main");
+  };
+  const openEdit = (k) => { startedAt.current = stamp(); setEditing({ k, was: JSON.stringify(game.rounds[k]) }); go("edit"); };
+  const saveEdit = (r) => {
+    const { k, was } = editing;
+    if (startedAt.current.split("/")[0] !== String(game.id) || JSON.stringify(game.rounds[k]) !== was) { say("הסיבוב הזה השתנה ממכשיר אחר בזמן העריכה. בדוק ונסה שוב."); return go("main"); }
+    save({ ...game, rounds: trimRounds({ ...game, rounds: game.rounds.map((x, i) => (i === k ? r : x)) }) }); go("main");
   };
   const dropLast = (enter) => {
     const next = { ...game, rounds: game.rounds.slice(0, -1) };
@@ -737,15 +757,18 @@ export default function App() {
   else if (!game) body = readOnly ? <main className="page"><header className="top"><h1>רמי</h1></header><p className="why">אין כרגע משחק פעיל. המסך יתעדכן לבד כשיתחיל משחק.</p></main>
     : <Setup terms={terms} history={history} online={online} onHistory={() => go("history")} onStart={(g, t) => { saveTerms(t); save(g); go("main"); }} />;
   else if (game.finish) body = <Summary game={game} st={st} readOnly={readOnly} say={say} onHistory={() => go("history")} onPlayer={setPlayer} onReopen={reopen} onNew={() => { save(null); go("main"); }} />;
-  else if (st.over !== null) body = <Finish key={game.rounds.length} game={game} st={st} readOnly={readOnly} onDone={finish} onUndo={() => dropLast(true)} />;
+  else if (view === "edit" && !readOnly && game.rounds[editing?.k] && !game.rounds[editing.k].parish) {
+    const before = { ...game, rounds: game.rounds.slice(0, editing.k) };
+    body = <RoundEntry key={"edit" + editing.k} game={before} st={replay(before)} initial={game.rounds[editing.k]} later={game.rounds.length - editing.k - 1} onClose={() => go("main")} onSave={saveEdit} />;
+  } else if (st.over !== null) body = <Finish key={game.rounds.length} game={game} st={st} readOnly={readOnly} onDone={finish} onUndo={() => dropLast(true)} onEdit={openEdit} />;
   else if (view === "round" && !readOnly) body = <RoundEntry key={startedAt.current} game={game} st={st} onClose={() => go("main")} onSave={saveRound} />;
-  else body = <Board game={game} st={st} readOnly={readOnly} online={online} onRound={openRound} onParish={() => setSheet("parish")} onMenu={() => setSheet("menu")} onHistory={() => go("history")} onPlayer={setPlayer} />;
+  else body = <Board game={game} st={st} readOnly={readOnly} online={online} onRound={openRound} onParish={() => setSheet("parish")} onMenu={() => setSheet("menu")} onHistory={() => go("history")} onPlayer={setPlayer} onEdit={openEdit} />;
 
   return (
     <div className="app"><style>{CSS}</style>{body}
       {player !== null && game && <PlayerSheet game={game} st={st} i={player} onClose={close} />}
       {sheet === "menu" && <Sheet title="אפשרויות" onClose={close}><div className="menu">
-        {game?.rounds.length > 0 && <button onClick={() => setSheet("undo")}><Icon d={I.undo} />{lastParish ? "ביטול הפריש האחרון" : "תיקון הסיבוב האחרון"}</button>}
+        {game?.rounds.length > 0 && <button onClick={() => setSheet("undo")}><Icon d={I.undo} />{lastParish ? "ביטול הפריש האחרון" : "מחיקת הסיבוב האחרון והזנה מחדש"}</button>}
         <button onClick={() => setSheet("terms")}><Icon d={I.coins} />סכומים בין השחקנים</button>
         <button onClick={shareView}><Icon d={I.share} />שיתוף קישור לצפייה בלבד</button>
         <button className="red" onClick={() => setSheet("new")}><Icon d={I.trash} />ביטול המשחק והתחלת חדש</button></div></Sheet>}
