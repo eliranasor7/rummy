@@ -130,7 +130,7 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } ca
 const asList = (v) => (v ? Object.values(v).filter((g) => g && g.players) : []);
 
 const histKey = (g) => String(g.gameId || g.dateTs || g.date + g.winner + g.rounds + JSON.stringify(g.players));
-const applyOp = (l, op) => { const k = op.add ? histKey(op.add) : op.del; const rest = l.filter((g) => histKey(g) !== k); return op.add ? [...rest, op.add] : rest; };
+const applyOp = (l, op) => { if (op.clear) return l.filter((g) => !op.clear.includes(histKey(g))); const k = op.add ? histKey(op.add) : op.del; const rest = l.filter((g) => histKey(g) !== k); return op.add ? [...rest, op.add] : rest; };
 
 // סכומים בין שחקנים נשמרים לפי שמות, ולכן חוזרים לבד במשחק הבא ובכל המכשירים.
 // c = עיגול, d = צבע הפוך, m = צבע דומה, b = בינגו, s = סכום המשחק. base = הסכום הרגיל, pairs = זוגות שסיכמו אחרת.
@@ -477,23 +477,37 @@ function RoundEntry({ game, st, onClose, onSave }) {
   const [joker, setJoker] = useState(false);
   const [fell, setFell] = useState(null);
   const [act, setAct] = useState(null);
+  // ירידת שורה אוטומטית: אחרי שתי ספרות כמעט מיד, אחרי ספרה אחת מחכים רגע לספרה נוספת
+  const timer = useRef(null), fresh = useRef(true);
+  const stop = () => clearTimeout(timer.current);
+  useEffect(() => stop, []);
+  const focus = (i) => { stop(); fresh.current = true; setAct(i); };
   const nm = (i) => game.players[i].name;
   const losers = st.order.filter((i) => i !== W);
   const filled = (i, p = pts, d = noDrop) => d[i] || (p[i] !== undefined && p[i] !== "");
-  const advance = (p, d) => { const nx = [...losers.slice(losers.indexOf(act) + 1), ...losers].find((i) => !filled(i, p, d)); if (nx === undefined) setStep(2); else setAct(nx); };
+  const advance = (p, d) => { stop(); const nx = [...losers.slice(losers.indexOf(act) + 1), ...losers].find((i) => !filled(i, p, d)); if (nx === undefined) setStep(2); else focus(nx); };
+  const type = (v) => {
+    stop();
+    const old = noDrop[act] ? "" : pts[act] || "", grew = v.length > old.length || (v.length === 1 && old !== v && old.length <= 1);
+    if (fresh.current && grew) v = v.slice(-1); // חוזרים לשחקן שכבר הוזן: הספרה הראשונה מחליפה את הישן
+    fresh.current = false;
+    const p = { ...pts, [act]: v }, d = { ...noDrop, [act]: false };
+    setPts(p); setNoDrop(d);
+    if (grew && v) timer.current = setTimeout(() => advance(p, d), v.length >= 3 ? 250 : v.length === 2 ? 600 : 1800);
+  };
   const round = { winner: W, pts: Object.fromEntries(losers.map((i) => [i, Number(pts[i]) || 0])), noDrop: Object.fromEntries(losers.filter((i) => noDrop[i]).map((i) => [i, true])), joker, fell: fell?.suit ? fell : null };
   const withCard = st.order.filter((i) => game.players[i].card);
   const pre = step === 2 ? replay({ ...game, rounds: [...game.rounds, round] }) : null;
   const pl = pre && pre.log[pre.log.length - 1];
   return (
     <main className="page entry">
-      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={() => (step ? setStep(step - 1) : onClose())} /><h1>סיבוב {st.no}</h1><IconBtn d={I.close} label="ביטול הסיבוב" onClick={onClose} /></header>
+      <header className="top"><IconBtn d={I.back} label="חזרה" onClick={() => { stop(); fresh.current = true; if (step) setStep(step - 1); else onClose(); }} /><h1>סיבוב {st.no}</h1><IconBtn d={I.close} label="ביטול הסיבוב" onClick={onClose} /></header>
       {st.dbl && <p className="dbl">הקלד נקודות רגילות. ההכפלה אוטומטית.</p>}
       {step === 0 && <section className="panel"><h2>מי ניצח בסיבוב?</h2>
-        <div className="winners">{st.order.map((i) => <button key={i} aria-pressed={W === i} onClick={() => { if (W !== i) { setPts({}); setNoDrop({}); } setW(i); setAct(st.order.find((x) => x !== i)); setStep(1); }}>{nm(i)}<small>{st.scores[i]}</small></button>)}</div></section>}
+        <div className="winners">{st.order.map((i) => <button key={i} aria-pressed={W === i} onClick={() => { if (W !== i) { setPts({}); setNoDrop({}); } setW(i); focus(st.order.find((x) => x !== i)); setStep(1); }}>{nm(i)}<small>{st.scores[i]}</small></button>)}</div></section>}
       {step === 1 && <section className="panel"><h2>כמה נקודות נשארו ביד?</h2>
-        <div className="pts">{losers.map((i) => <button key={i} aria-pressed={act === i} onClick={() => setAct(i)}><span>{nm(i)}</span><b className={filled(i) ? "" : "empty"}>{noDrop[i] ? "לא הוריד · 100" : pts[i] || "0"}</b></button>)}</div>
-        <Pad value={noDrop[act] ? "" : pts[act] || ""} onChange={(v) => { setNoDrop({ ...noDrop, [act]: false }); setPts({ ...pts, [act]: v }); }}
+        <div className="pts">{losers.map((i) => <button key={i} aria-pressed={act === i} onClick={() => focus(i)}><span>{nm(i)}</span><b className={filled(i) ? "" : "empty"}>{noDrop[i] ? "לא הוריד · 100" : pts[i] || "0"}</b></button>)}</div>
+        <Pad value={noDrop[act] ? "" : pts[act] || ""} onChange={type}
           onNext={() => filled(act) && advance(pts, noDrop)}
           extra={<button className="nd" dir="rtl" onClick={() => { const d = { ...noDrop, [act]: true }, p = { ...pts, [act]: "" }; setNoDrop(d); setPts(p); advance(p, d); }}>לא הוריד יד (100)</button>} />
       </section>}
@@ -568,9 +582,10 @@ function Summary({ game, st, readOnly, onNew, onReopen, onPlayer, onHistory, say
 }
 
 // ═══ היסטוריה ═══
-function History({ list, readOnly, onBack, onDelete }) {
+function History({ list, readOnly, onBack, onDelete, onClear }) {
   const [open, setOpen] = useState(null);
   const [del, setDel] = useState(null);
+  const [wipe, setWipe] = useState(false);
   const agg = {};
   list.forEach((g) => g.players.forEach((p) => {
     const a = (agg[p.name] ||= { name: p.name, games: 0, wins: 0, total: 0, circles: 0, joker: 0, card: 0, bonuses: 0 });
@@ -586,7 +601,9 @@ function History({ list, readOnly, onBack, onDelete }) {
         <section className="panel"><h2>משחקים</h2>{list.slice().reverse().map((g, k) => <div className="gm" key={histKey(g)}>
           <button aria-expanded={open === k} onClick={() => setOpen(open === k ? null : k)}><b>{g.winner}</b><span>{g.date} · {g.rounds} סיבובים</span></button>
           {open === k && <div>{g.players.map((p) => <p key={p.name}><span>{p.name}{p.circles > 0 ? " · " + p.circles + " עיגולים" : ""}</span><Money v={Number(p.total) || 0} /></p>)}
-            {!readOnly && <button className="link red" onClick={() => setDel(g)}>מחיקת המשחק</button>}</div>}</div>)}</section></>}
+            {!readOnly && <button className="link red" onClick={() => setDel(g)}>מחיקת המשחק</button>}</div>}</div>)}
+          {!readOnly && <button className="link red" onClick={() => setWipe(true)}>מחיקת כל ההיסטוריה</button>}</section></>}
+      {wipe && <Confirm title="למחוק את כל ההיסטוריה?" text={(list.length === 1 ? "משחק אחד יימחק" : list.length + " משחקים יימחקו") + " אצל כולם, עם המאזן של כל הזמנים. אי אפשר לשחזר. הסכומים בין השחקנים נשארים."} yes="מחק הכול" onClose={() => setWipe(false)} onYes={() => { onClear(); setWipe(false); setOpen(null); }} />}
       {del && <Confirm title="למחוק את המשחק?" text={"המשחק מ־" + del.date + " יימחק מההיסטוריה ומהמאזן של כולם. אי אפשר לשחזר."} yes="מחק" onClose={() => setDel(null)} onYes={() => { onDelete(del); setDel(null); setOpen(null); }} />}
     </main>
   );
@@ -715,7 +732,7 @@ export default function App() {
   const lastParish = game?.rounds[game.rounds.length - 1]?.parish;
 
   let body;
-  if (view === "history") body = <History list={history} readOnly={readOnly} onBack={() => go("main")} onDelete={(g) => editHistory({ del: histKey(g) })} />;
+  if (view === "history") body = <History list={history} readOnly={readOnly} onBack={() => go("main")} onDelete={(g) => editHistory({ del: histKey(g) })} onClear={() => editHistory({ clear: history.map(histKey) })} />;
   else if (!game && !ready) body = <p className="load">טוען את המשחק…</p>;
   else if (!game) body = readOnly ? <main className="page"><header className="top"><h1>רמי</h1></header><p className="why">אין כרגע משחק פעיל. המסך יתעדכן לבד כשיתחיל משחק.</p></main>
     : <Setup terms={terms} history={history} online={online} onHistory={() => go("history")} onStart={(g, t) => { saveTerms(t); save(g); go("main"); }} />;
